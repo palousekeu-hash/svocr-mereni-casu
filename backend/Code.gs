@@ -15,8 +15,26 @@ const ADMIN_TYPES = ['race', 'race.del', 'startlist'];
 const PULL_LIMIT = 1500;
 const EXPORT_FOLDER = 'Měření SVoČR';
 
+/**
+ * Tabulka s daty. Funguje, ať je skript vázaný na tabulku (Rozšíření → Apps Script),
+ * nebo samostatný (script.google.com) – pak si tabulku založí sám a pamatuje si její ID.
+ */
+function ss_() {
+  const active = SpreadsheetApp.getActiveSpreadsheet();
+  if (active) return active;
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('DATA_SS');
+  if (id) { try { return SpreadsheetApp.openById(id); } catch (err) {} }
+  const ss = SpreadsheetApp.create('Měření SVoČR – data');
+  const folders = DriveApp.getFoldersByName(EXPORT_FOLDER);
+  const folder = folders.hasNext() ? folders.next() : DriveApp.createFolder(EXPORT_FOLDER);
+  DriveApp.getFileById(ss.getId()).moveTo(folder);
+  props.setProperty('DATA_SS', ss.getId());
+  return ss;
+}
+
 function setup() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = ss_();
   let ev = ss.getSheetByName(SHEET_EV);
   if (!ev) {
     ev = ss.insertSheet(SHEET_EV);
@@ -29,17 +47,26 @@ function setup() {
     c.getRange(1, 1, 3, 2).setValues([['klíč', 'hodnota'], ['PIN', ''], ['ADMIN', String(Math.floor(100000 + Math.random() * 900000))]]);
     c.getRange('B:B').setNumberFormat('@');
   }
-  return 'Hotovo. Kód správce najdeš na listu Nastavení (řádek ADMIN).';
+  const def = ss.getSheetByName('List 1') || ss.getSheetByName('Sheet1');
+  if (def && ss.getSheets().length > 2) ss.deleteSheet(def);
+  const msg = 'Hotovo. Data: ' + ss.getUrl() + ' – kód správce je na listu Nastavení (řádek ADMIN): ' + getCfg_('ADMIN');
+  Logger.log(msg);
+  return msg;
+}
+
+function ensure_() {
+  const ss = ss_();
+  if (!ss.getSheetByName(SHEET_EV) || !ss.getSheetByName(SHEET_CFG)) setup();
 }
 
 function getCfg_(key) {
-  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_CFG);
+  const sh = ss_().getSheetByName(SHEET_CFG);
   const vals = sh.getDataRange().getValues();
   for (const r of vals) if (String(r[0]).trim().toUpperCase() === key) return String(r[1]).trim();
   return '';
 }
 function setCfg_(key, value) {
-  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_CFG);
+  const sh = ss_().getSheetByName(SHEET_CFG);
   const vals = sh.getDataRange().getValues();
   for (let i = 0; i < vals.length; i++) if (String(vals[i][0]).trim().toUpperCase() === key) { sh.getRange(i + 1, 2).setValue(value); return; }
   sh.appendRow([key, value]);
@@ -52,6 +79,7 @@ function json_(obj) {
 function doGet(e) {
   const p = (e && e.parameter) || {};
   try {
+    ensure_();
     if (p.a === 'time') return json_({ now: Date.now() });
     if (p.a === 'pull') return json_(pull_(+p.since || 0));
     return json_({ ok: true, app: 'svocr-mereni-casu', now: Date.now() });
@@ -64,6 +92,7 @@ function doPost(e) {
   let body = {};
   try { body = JSON.parse(e.postData.contents); } catch (err) { return json_({ error: 'Neplatný požadavek' }); }
   try {
+    ensure_();
     if (body.a === 'push') return json_(push_(body));
     if (body.a === 'checkAdmin') { checkAdmin_(body.admin); return json_({ ok: true }); }
     if (body.a === 'setPin') { checkAdmin_(body.admin); setCfg_('PIN', body.pin || ''); return json_({ ok: true }); }
@@ -92,7 +121,7 @@ function push_(body) {
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_EV);
+    const sh = ss_().getSheetByName(SHEET_EV);
     const last = sh.getLastRow();
     const have = new Set(last > 1 ? sh.getRange(2, 2, last - 1, 1).getValues().map(r => r[0]) : []);
     const serverAt = Date.now();
@@ -113,7 +142,7 @@ function push_(body) {
 }
 
 function pull_(since) {
-  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_EV);
+  const sh = ss_().getSheetByName(SHEET_EV);
   const last = sh.getLastRow();
   const first = since + 2; // řádek 1 je hlavička, seq n je na řádku n+1
   if (first > last) return { events: [], cursor: since, more: false, now: Date.now() };

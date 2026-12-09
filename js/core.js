@@ -2,6 +2,8 @@
 // Všechny zápisy jsou neměnné události (append-only). Díky tomu se dají bezpečně
 // slučovat z více telefonů, i když byly chvíli offline.
 
+// Výchozí server SVoČR (Google Apps Script). V Nastavení jde změnit.
+export const DEFAULT_API = 'https://script.google.com/macros/s/AKfycbzikAnoRVVkZx7RCyO_BrAxY4TSITds8EZMy_mztgWrLh8oUDIRC9Vgath0A_aZKF8s/exec';
 const LS_EV = 'svm.events';
 const LS_OUT = 'svm.outbox';
 const LS_CFG = 'svm.cfg';
@@ -20,7 +22,7 @@ const ON_COURSE_MAX = 3 * 3600 * 1000;
 function load(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } }
 function save(k, v) { localStorage.setItem(k, JSON.stringify(v)); }
 
-export const cfg = Object.assign({ api: '', pin: '', who: '', admin: '', offset: 0, offsetErr: null, offsetAt: 0, race: '', dev: '' }, load(LS_CFG, {}));
+export const cfg = Object.assign({ api: DEFAULT_API, pin: '', who: '', admin: '', offset: 0, offsetErr: null, offsetAt: 0, race: '', dev: '' }, load(LS_CFG, {}));
 if (!cfg.dev) cfg.dev = uid();
 export function saveCfg() { save(LS_CFG, cfg); }
 saveCfg();
