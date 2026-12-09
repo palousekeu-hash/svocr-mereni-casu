@@ -1,5 +1,5 @@
 // Service worker: aplikace se načte i bez signálu.
-const CACHE = 'svm-v0.1.1';
+const CACHE = 'svm-v0.1.2';
 const FILES = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/core.js', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())); });

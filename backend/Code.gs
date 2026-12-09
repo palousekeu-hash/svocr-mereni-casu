@@ -25,6 +25,17 @@ function ss_() {
   const props = PropertiesService.getScriptProperties();
   const id = props.getProperty('DATA_SS');
   if (id) { try { return SpreadsheetApp.openById(id); } catch (err) {} }
+  // zámek: při prvním spuštění může přijít víc požadavků najednou
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const id2 = props.getProperty('DATA_SS');
+    if (id2) { try { return SpreadsheetApp.openById(id2); } catch (err) {} }
+    return createDataSs_(props);
+  } finally { lock.releaseLock(); }
+}
+
+function createDataSs_(props) {
   const ss = SpreadsheetApp.create('Měření SVoČR – data');
   const folders = DriveApp.getFoldersByName(EXPORT_FOLDER);
   const folder = folders.hasNext() ? folders.next() : DriveApp.createFolder(EXPORT_FOLDER);

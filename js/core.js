@@ -149,7 +149,10 @@ export function races() {
   return list.filter(r => !del.has(r.id)).sort((a, b) => b.at - a.at).map(r => ({ id: r.id, name: r.name, at: r.at }));
 }
 
-export function catOf(n) {
+// Kategorie: ze startovky (import CSV), jinak podle startovního čísla
+export function catOf(n, st) {
+  const c = st && st.crews && st.crews.get(String(n));
+  if (c && c.cat) return c.cat;
   n = +n;
   for (const [a, b, name] of CATS) if (n >= a && n <= b) return name;
   return 'Ostatní';
@@ -268,7 +271,7 @@ export function results(st, disc) {
   const rows = [];
   for (const c of crews.values()) {
     const info = st.crews.get(c.crew) || {};
-    const row = { crew: c.crew, name: info.name || '', members: info.members || [], cat: catOf(c.crew), r: {}, total: null, dnf: false, partial: false };
+    const row = { crew: c.crew, name: info.name || '', members: info.members || [], cat: catOf(c.crew, st), r: {}, total: null, dnf: false, partial: false };
     for (const rd of [1, 2]) {
       const r = c.rounds[rd];
       if (!r) continue;
@@ -288,7 +291,8 @@ export function results(st, disc) {
   }
   const cats = new Map();
   for (const row of rows) { if (!cats.has(row.cat)) cats.set(row.cat, []); cats.get(row.cat).push(row); }
-  const order = [...CATS.map(c => c[2]), 'Ostatní'];
+  const custom = [...new Set([...st.crews.values()].map(c => c.cat).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'cs'));
+  const order = [...custom, ...CATS.map(c => c[2]), 'Ostatní'];
   const out = [];
   for (const name of order) {
     const list = cats.get(name); if (!list) continue;
@@ -320,10 +324,39 @@ export function fmtClock(t, dec = 1) {
   if (dec) s += ',' + String(Math.floor(d.getMilliseconds() / (dec === 1 ? 100 : 10))).padStart(dec, '0');
   return s;
 }
+// Jednoduchý CSV parser (uvozovky, čárky)
+export function parseCsvLine(line, sep = ',') {
+  const out = []; let cur = '', q = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (q) { if (ch === '"') { if (line[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += ch; }
+    else if (ch === '"') q = true;
+    else if (ch === sep) { out.push(cur); cur = ''; }
+    else cur += ch;
+  }
+  out.push(cur);
+  return out.map(s => s.trim());
+}
+
+// Export startovky ze závodního systému SVoČR:
+// pořadí,0,"P5 - Ji","název posádky","Příjmení Jméno [rr]#…",oddíly,00:00:00,00:00:00
+const SVOCR_ROW = /^\s*\d+\s*,\s*\d+\s*,/;
+
 export function parseStartlist(text) {
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (lines.length && lines.filter(l => SVOCR_ROW.test(l)).length >= lines.length / 2) {
+    // čísla posádek = pořadí v souboru (odpovídá pořadí startu), kategorie ze souboru
+    const out = [];
+    for (const l of lines) {
+      if (!SVOCR_ROW.test(l)) continue;
+      const f = parseCsvLine(l);
+      const members = (f[4] || '').split('#').map(m => m.replace(/\s*\[\d*\]\s*$/, '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+      out.push({ n: String(out.length + 1), name: f[3] || '', members: members.slice(0, 6), cat: (f[2] || '').trim(), ord: f[0], club: f[5] || '' });
+    }
+    return out;
+  }
   const out = [];
-  for (const line of text.split(/\r?\n/)) {
-    const l = line.trim(); if (!l) continue;
+  for (const l of lines) {
     let parts = l.split(/[;\t]/).map(s => s.trim());
     if (parts.length === 1) { const m = l.match(/^(\d+)\s+(.*)$/); parts = m ? [m[1], m[2]] : [l]; }
     const n = parts[0].replace(/\D/g, '');
@@ -331,4 +364,11 @@ export function parseStartlist(text) {
     out.push({ n, name: parts[1] || '', members: parts.slice(2, 7).filter(Boolean) });
   }
   return out;
+}
+
+// Soubor startovky: UTF-8, jinak Windows-1250 (export z Excelu / závodního programu)
+export async function readTextFile(file) {
+  const buf = await file.arrayBuffer();
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf).replace(/^\ufeff/, ''); }
+  catch { return new TextDecoder('windows-1250').decode(buf); }
 }

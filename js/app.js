@@ -1,6 +1,6 @@
 import {
   cfg, saveCfg, status, onChange, addEvent, sync, timeSync, races, derive, onCourse, results, penOf,
-  DISCS, GATES, catOf, fmtSec, fmtClock, now, parseStartlist, pendingCount, exportEvents, importEvents,
+  DISCS, GATES, catOf, fmtSec, fmtClock, now, parseStartlist, pendingCount, exportEvents, importEvents, readTextFile,
   resetLocal, apiPost, ADMIN_TYPES,
 } from './core.js';
 
@@ -50,7 +50,7 @@ async function keepAwake() {
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { keepAwake(); sync(); } });
 
-function crewName(st, n) { const c = st.crews.get(String(n)); return c && c.name ? c.name : ''; }
+function crewName(st, n) { const c = st.crews.get(String(n)); if (!c) return ''; return (c.cat ? c.cat.replace(/^P5 - /, '') + ' · ' : '') + (c.name || ''); }
 function needRace() {
   const st = cfg.race ? derive(cfg.race) : null;
   if (!st || !st.race) return null;
@@ -146,6 +146,7 @@ VIEWS.start = () => {
   keepAwake();
   let queue = []; // hromadný start
   let iv = null;  // intervalový start
+  let ivcDefaulted = false;
   main.innerHTML = `
     <div class="seg" id="disc">${Object.entries(DISCS).map(([k, v]) => `<button data-v="${k}">${v}</button>`).join('')}</div>
     <div class="seg" id="round"><button data-v="1">1. kolo</button><button data-v="2">2. kolo</button></div>
@@ -234,7 +235,7 @@ VIEWS.start = () => {
       beep(1200, 0.6);
       $('#ivcount').textContent = 'START';
       const nxt = buildPlan(st)[0];
-      iv.next += (nxt && catOf(nxt) !== catOf(cur) ? Math.max(iv.cat, iv.int) : iv.int) * 1000;
+      iv.next += (nxt && catOf(nxt, st) !== catOf(cur, st) ? Math.max(iv.cat, iv.int) : iv.int) * 1000;
       iv.lastBeep = null;
       return;
     }
@@ -245,8 +246,8 @@ VIEWS.start = () => {
     $('#ivnext').innerHTML = `Startuje <b>č. ${esc(cur)}</b> ${esc(crewName(st, cur))} v ${fmtClock(iv.next, 0)}`;
     let tt = iv.next, prev = cur;
     $('#ivplan').innerHTML = plan.slice(0, 8).map((n, i) => {
-      if (i) { tt += (catOf(n) !== catOf(prev) ? Math.max(iv.cat, iv.int) : iv.int) * 1000; }
-      const newCat = i && catOf(n) !== catOf(prev); prev = n;
+      if (i) { tt += (catOf(n, st) !== catOf(prev, st) ? Math.max(iv.cat, iv.int) : iv.int) * 1000; }
+      const newCat = i && catOf(n, st) !== catOf(prev, st); prev = n;
       return `<div class="li"><span>${fmtClock(tt, 0)}</span><b>${esc(n)}</b><span>${esc(crewName(st, n))}</span>${newCat ? '<span class="tag">nová kategorie</span>' : ''}</div>`;
     }).join('');
     $('#ivskipped').innerHTML = iv.skipped.length ? 'Přeskočeno: ' + iv.skipped.map(n => `<span class="chip" data-back="${n}">${n} ↩</span>`).join('') : '';
@@ -281,6 +282,8 @@ VIEWS.start = () => {
         <div class="li"><b>${esc(r.crew)}</b><span>${esc(crewName(st, r.crew))}</span>
         <span class="mono">${r.dnf ? 'DNF' : fmtSec(r.time)}</span><span class="small ${r.spread > 1.5 ? 'bad' : 'muted'}">${r.n}× · ${r.spread.toFixed(2)} s</span></div>`).join('') || '<div class="muted">Zatím žádné.</div>';
       if (iv) ivTick();
+      // startovka SVoČR střídá kategorie posádku po posádce -> delší pauza mezi kategoriemi nedává smysl
+      if (!ivcDefaulted && [...st.crews.values()].some(c => c.cat)) { $('#ivc').value = '0'; ivcDefaulted = true; }
     },
     destroy() { if (iv) clearInterval(iv.timer); },
   };
@@ -542,7 +545,7 @@ VIEWS.tv = () => {
       $('#tvres').innerHTML = Object.keys(DISCS).map(d => {
         const g = results(st, d); if (!g.length) return '';
         const last = [...st.runs.values()].filter(r => r.disc === d && r.done).sort((a, b) => b.start - a.start)[0];
-        const curCat = last ? catOf(last.crew) : null;
+        const curCat = last ? catOf(last.crew, st) : null;
         return `<h3>${DISCS[d]}</h3>` + g.filter(x => x.rows.some(r => r.total != null || r.dnf)).map(x => `<div class="cat">${esc(x.cat)}</div>` + x.rows.filter(r => r.total != null || r.dnf).slice(0, x.cat === curCat ? 99 : 3).map(r => `<div class="tvres"><span>${r.place ?? ''}</span><b>${esc(r.crew)}</b><span>${esc(r.name)}</span><span class="mono">${r.dnf ? 'DNF' : fmtSec(r.total)}</span></div>`).join('')).join('');
       }).join('');
     },
@@ -558,13 +561,22 @@ VIEWS.admin = () => {
       <div class="right"><button class="btn sm" id="alogout">Odhlásit</button></div>
       <div class="card"><h3>Závody</h3><div class="row"><input id="rname" placeholder="název nového závodu"><button class="btn go" id="radd">Založit</button></div><div class="list" id="rlist"></div></div>
       <div class="card"><h3>Startovní listina</h3><p class="small muted">Jedna posádka na řádek: číslo; název; člen 1; … člen 5 (středník nebo tabulátor). Platí pro závod vybraný nahoře.</p>
-        <textarea id="sl" rows="10" placeholder="1;Kotva Plzeň A;Jan Novák;Petr Svoboda"></textarea><button class="btn" id="slsave">Uložit startovku</button></div>
+        <label class="btn">Načíst soubor CSV<input type="file" id="slfile" accept=".csv,.txt,text/csv" hidden></label>
+        <p class="small muted">Umí i export startovky SVoČR (pořadí, kategorie, posádka, členové #…). Posádky se pak očíslují 1, 2, 3… v pořadí souboru.</p>
+        <textarea id="sl" rows="10" placeholder="1;Kotva Plzeň A;Jan Novák;Petr Svoboda"></textarea><div id="slprev" class="small muted"></div><button class="btn" id="slsave">Uložit startovku</button></div>
       <div class="card"><h3>PIN pro rozhodčí</h3><div class="row"><input id="newpin" placeholder="nový PIN (prázdný = bez PINu)"><button class="btn" id="pinsave">Nastavit</button></div></div>
       <div class="card"><h3>Odkazy</h3><div class="list small" id="links"></div></div>
     </div>`;
   $('#alog').onclick = async () => {
     const code = $('#acode').value.trim(); if (!code) return;
-    if (cfg.api) { try { await apiPost({ a: 'checkAdmin', admin: code }); } catch (e) { return toast(e.message, true); } }
+    if (cfg.api) {
+      try { await apiPost({ a: 'checkAdmin', admin: code }); }
+      catch (e) {
+        // bez signálu přihlásit, kód ověří server až při odeslání zápisů
+        if (e instanceof TypeError) toast('Bez spojení – kód se ověří později.');
+        else return toast(e.message, true);
+      }
+    }
     cfg.admin = code; saveCfg(); route();
   };
   $('#alogout').onclick = () => { cfg.admin = ''; saveCfg(); route(); };
@@ -576,6 +588,16 @@ VIEWS.admin = () => {
   $('#rlist').onclick = e => {
     const id = e.target.dataset.rdel;
     if (id && confirm('Smazat závod? Zmizí ze všech aplikací.')) addEvent('race.del', { race: id, ref: id });
+  };
+  const preview = () => {
+    const crews = parseStartlist($('#sl').value);
+    const cats = [...new Set(crews.map(c => c.cat).filter(Boolean))];
+    $('#slprev').textContent = crews.length ? `${crews.length} posádek${cats.length ? ' · kategorie: ' + cats.join(', ') : ''}` : '';
+  };
+  $('#sl').oninput = preview;
+  $('#slfile').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    $('#sl').value = await readTextFile(f); e.target.value = ''; preview();
   };
   $('#slsave').onclick = () => {
     const st = needRace(); if (!st) return toast('Vyber závod nahoře.', true);
@@ -594,7 +616,11 @@ VIEWS.admin = () => {
       $('#rlist').innerHTML = races().map(r => `<div class="li"><span>${esc(r.name)}</span><span class="small muted">${new Date(r.at).toLocaleDateString('cs-CZ')}</span><button class="x" data-rdel="${r.id}">Smazat</button></div>`).join('') || '<div class="muted">Žádné závody.</div>';
       if (st && st.race && lastRace !== st.race.id) {
         lastRace = st.race.id;
-        $('#sl').value = [...st.crews.values()].map(c => [c.n, c.name, ...(c.members || [])].join(';')).join('\n');
+        const cs = [...st.crews.values()];
+        $('#sl').value = cs.some(c => c.cat)
+          ? cs.map(c => [c.ord || c.n, 0, c.cat || '', c.name || '', (c.members || []).join('#'), c.club || ''].map(v => /[,"#]/.test(String(v)) || v === c.name ? '"' + String(v).replace(/"/g, '""') + '"' : v).join(',')).join('\n')
+          : cs.map(c => [c.n, c.name, ...(c.members || [])].join(';')).join('\n');
+        preview();
       }
       const base = location.href.split('#')[0];
       $('#links').innerHTML = Object.entries(ROLES).filter(([k]) => k !== 'admin').map(([k, v]) => `<div class="li"><span>${v.title}</span><a href="${base}#/${k}">${esc(base)}#/${k}</a></div>`).join('');
