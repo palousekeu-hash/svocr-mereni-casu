@@ -16,14 +16,22 @@ export const CATS = [
   [51, 59, 'Starší žáci'], [60, 69, 'Mladší žáci'],
 ];
 export const ADMIN_TYPES = ['race', 'race.del', 'startlist'];
+// Kdo smí zápis odeslat: 'cas' = startér/cílař/mezičasy, 'branky' = brankoví rozhodčí, 'admin' = správce
+export function roleOf(type) {
+  if (ADMIN_TYPES.includes(type)) return 'admin';
+  if (type === 'pen') return 'branky';
+  return 'cas';
+}
+export const pins = () => ({ cas: cfg.pinCas || '', branky: cfg.pinBranky || '' });
 const TOL = 1.5; // s – tolerance shody cílařů
 const ON_COURSE_MAX = 3 * 3600 * 1000;
 
 function load(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } }
 function save(k, v) { localStorage.setItem(k, JSON.stringify(v)); }
 
-export const cfg = Object.assign({ api: DEFAULT_API, pin: '', who: '', admin: '', offset: 0, offsetErr: null, offsetAt: 0, race: '', dev: '' }, load(LS_CFG, {}));
+export const cfg = Object.assign({ api: DEFAULT_API, pinCas: '', pinBranky: '', who: '', admin: '', offset: 0, offsetErr: null, offsetAt: 0, race: '', dev: '' }, load(LS_CFG, {}));
 if (!cfg.dev) cfg.dev = uid();
+if (cfg.pin != null) { if (!cfg.pinCas) cfg.pinCas = cfg.pin; delete cfg.pin; } // starší verze měla jeden PIN
 export function saveCfg() { save(LS_CFG, cfg); }
 saveCfg();
 
@@ -31,7 +39,7 @@ let events = load(LS_EV, {});
 let outbox = load(LS_OUT, []);
 let cursor = load(LS_CUR, 0);
 const listeners = new Set();
-export const status = { online: navigator.onLine, syncing: false, lastSync: 0, error: '' };
+export const status = { online: navigator.onLine, syncing: false, lastSync: 0, error: '', pinNeed: {} };
 
 export function uid() {
   if (crypto.randomUUID) return crypto.randomUUID().replace(/-/g, '').slice(0, 16);
@@ -66,6 +74,7 @@ export function allEvents() { return Object.values(events); }
 export function addEvent(type, data) {
   const ev = Object.assign({ id: uid(), type, at: now(), who: cfg.who || '', dev: cfg.dev }, data);
   if (type === 'race') ev.race = ev.id;
+  if (type === 'del') ev.role = roleOf(events[ev.ref] ? events[ev.ref].type : 'start');
   events[ev.id] = ev;
   outbox.push(ev.id);
   persist(); emit();
@@ -95,6 +104,12 @@ async function apiGet(params) {
   if (j.error) throw new Error(j.error);
   return j;
 }
+// Ověří PIN role na serveru. Bez spojení vrátí null (nevíme).
+export async function checkPin(role, pin) {
+  if (!cfg.api) return true;
+  try { await apiPost({ a: 'checkPin', role, pin }); return true; }
+  catch (e) { if (e instanceof TypeError) return null; return false; }
+}
 export async function apiPost(body) {
   // text/plain = "simple request", Apps Script tak nepotřebuje CORS preflight
   const r = await fetch(cfg.api, { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain;charset=utf-8' } });
@@ -110,12 +125,20 @@ export function sync() {
   syncP = (async () => {
     status.syncing = true; emit();
     try {
+      let pushErr = null;
       while (outbox.length) {
         const ids = outbox.slice(0, 100);
         const batch = ids.map(id => events[id]).filter(Boolean);
-        await apiPost({ a: 'push', pin: cfg.pin, admin: cfg.admin, events: batch });
-        outbox = outbox.filter(id => !ids.includes(id));
+        const r = await apiPost({ a: 'push', pins: pins(), admin: cfg.admin, events: batch });
+        const done = new Set(r.done || ids);
+        outbox = outbox.filter(id => !done.has(id));
         persist();
+        const rej = r.rejected || {};
+        if (Object.keys(rej).length) {
+          for (const role of Object.keys(rej)) status.pinNeed[role] = true;
+          pushErr = new Error(rej.admin ? 'Špatný kód správce' : 'Špatný PIN – zápisy čekají v telefonu');
+          break;
+        }
       }
       for (let guard = 0; guard < 50; guard++) {
         const r = await apiGet({ a: 'pull', since: cursor });
@@ -124,11 +147,12 @@ export function sync() {
         persist();
         if (!r.more) break;
       }
-      status.error = ''; status.online = true; status.lastSync = Date.now();
+      status.online = true;
+      if (pushErr) throw pushErr;
+      status.error = ''; status.pinNeed = {}; status.lastSync = Date.now();
       if (!cfg.offsetAt || Date.now() - cfg.offsetAt > 10 * 60 * 1000) await timeSync().catch(() => {});
     } catch (e) {
       status.error = String(e.message || e);
-      if (/PIN/i.test(status.error)) status.pinBad = true;
     } finally {
       status.syncing = false; syncP = null; emit();
     }

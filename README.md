@@ -20,6 +20,9 @@ mezičasy, výsledky, monitor pro diváky a správce závodů.
   - slalom = lepší ze dvou kol (čas + trestné vteřiny), sprint = součet obou jízd, sjezd = nejlepší jízda,
   - kategorie podle startovního čísla: 1–10 muži, 11–19 ženy, 20–29 junioři, 30–39 juniorky,
     51–59 starší žáci, 60–69 mladší žáci.
+- **Dva PINy:** startér, cílař a mezičasy mají jiný PIN než brankoví rozhodčí. Nastavuje je správce;
+  kód správce platí všude. Server zápis s nesprávným PINem odmítne a zápis zůstane v telefonu,
+  dokud se nezadá správný PIN.
 - **Záloha bez internetu:** v Nastavení jde zápisy stáhnout do souboru a v jiném telefonu načíst.
 
 ## Struktura
@@ -39,7 +42,7 @@ backend/Code.gs              server pro Google Apps Script
 1. Vytvoř novou Google Tabulku, např. „Měření SVoČR – data“.
 2. *Rozšíření → Apps Script*, smaž obsah a vlož celý soubor `backend/Code.gs`.
 3. Nahoře vyber funkci `setup` a klikni na *Spustit* (povol přístup). Vzniknou listy
-   **Události** a **Nastavení**; v Nastavení je v řádku `ADMIN` kód správce.
+   **Události** a **Nastavení**; v Nastavení jsou řádky `PIN_CAS`, `PIN_BRANKY` a `ADMIN` (kód správce).
 4. *Implementovat → Nová implementace → Webová aplikace*:
    spustit jako **Já**, přístup **Kdokoli**. Zkopíruj adresu končící na `/exec`.
 

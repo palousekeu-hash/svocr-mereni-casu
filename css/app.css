@@ -65,3 +65,10 @@ body[data-view=tv] main{max-width:none}body[data-view=tv] footer{display:none}
 .gates{display:flex;gap:3px;margin-top:4px}.gates i{font-style:normal;width:26px;height:22px;border-radius:4px;font-size:12px;display:flex;align-items:center;justify-content:center;background:var(--line);color:#fff}
 .gates .g0{background:var(--ok)}.gates .g5{background:var(--g5)}.gates .g50{background:var(--g50)}
 @media (max-width:700px){.tvb{grid-template-columns:1fr}}
+/* brankový rozhodčí – zafixovaný pruh s posádkou */
+.fixbar{position:sticky;top:var(--hh,52px);z-index:4;background:var(--bg);margin:0 -12px;padding:6px 12px 8px;border-bottom:1px solid var(--line);box-shadow:0 4px 10px rgba(0,0,0,.06)}
+.chips.scroll{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;margin-bottom:6px}.chips.scroll .chip{flex:0 0 auto;font-size:20px;padding:6px 14px}
+.selfix{display:flex;align-items:center;gap:10px;background:var(--card);border:2px solid var(--pri);border-radius:12px;padding:8px 10px}
+.selwho{flex:1;min-width:0}.selwho span{font-weight:600}.selwho .num{font-size:26px}
+.selsum{text-align:center}.selsum b{font-size:22px}
+.chip sup{font-size:12px;opacity:.75;margin-left:1px}

@@ -1,7 +1,7 @@
 import {
   cfg, saveCfg, status, onChange, addEvent, sync, timeSync, races, derive, onCourse, results, penOf,
   DISCS, GATES, catOf, fmtSec, fmtClock, now, parseStartlist, pendingCount, exportEvents, importEvents, readTextFile,
-  resetLocal, apiPost, ADMIN_TYPES,
+  resetLocal, apiPost, checkPin, pins,
 } from './core.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -66,6 +66,34 @@ function askName() {
   if (n && n.trim()) { cfg.who = n.trim(); saveCfg(); renderChrome(); }
 }
 
+// ---------- PIN podle role ----------
+const PIN_LABEL = { cas: 'PIN pro startéra a cílaře', branky: 'PIN pro brankové rozhodčí' };
+const pinKey = role => role === 'branky' ? 'pinBranky' : 'pinCas';
+const pinNeed = {}; // role -> server chce PIN a my ho nemáme správně
+async function pinInit(role) {
+  if (cfg[pinKey(role)] && !status.pinNeed[role]) return;
+  const ok = await checkPin(role, cfg[pinKey(role)] || '');
+  pinNeed[role] = ok === false;
+  refresh();
+}
+function pinRender(role) {
+  const box = $('#pinbox'); if (!box) return;
+  const need = pinNeed[role] || status.pinNeed[role];
+  if (!need) { box.innerHTML = ''; return; }
+  if (box.dataset.shown === role) return; // nepřekreslovat během psaní
+  box.dataset.shown = role;
+  box.innerHTML = `<div class="card warnbox"><b>${PIN_LABEL[role]}</b>
+    <div class="small">${status.pinNeed[role] ? 'Server zápisy odmítl – PIN je špatný nebo se změnil. Zápisy čekají v telefonu.' : 'Bez PINu nejde zapisovat. Dostaneš ho od organizátora.'}</div>
+    <div class="row"><input id="pinin" inputmode="numeric" autocomplete="off" placeholder="PIN"><button class="btn" id="pinok">OK</button></div></div>`;
+  $('#pinok').onclick = async () => {
+    const v = $('#pinin').value.trim();
+    const ok = await checkPin(role, v);
+    if (ok === false) return toast('Špatný PIN.', true);
+    cfg[pinKey(role)] = v; saveCfg(); pinNeed[role] = false; status.pinNeed[role] = false; box.dataset.shown = ''; box.innerHTML = '';
+    toast(ok ? 'PIN ověřen' : 'Uloženo – ověří se po připojení'); sync();
+  };
+}
+
 // ---------- hlavička ----------
 function renderChrome() {
   const rs = races();
@@ -77,6 +105,7 @@ function renderChrome() {
   const s = $('#sync');
   let cls = 'ok', txt = '';
   if (!cfg.api) { cls = 'warn'; txt = 'jen v telefonu'; }
+  else if (Object.values(status.pinNeed || {}).some(Boolean)) { cls = 'bad'; txt = `špatný PIN · ${pend} čeká`; }
   else if (status.error) { cls = 'bad'; txt = (pend ? `offline · ${pend} čeká` : 'offline'); }
   else if (status.syncing) { cls = 'ok'; txt = 'synchronizuji…'; }
   else { txt = pend ? `${pend} čeká` : 'online'; }
@@ -104,6 +133,9 @@ function route() {
   refresh();
 }
 window.addEventListener('hashchange', route);
+// výška hlavičky pro zafixované pruhy (position: sticky)
+const setHh = () => document.documentElement.style.setProperty('--hh', document.querySelector('header').offsetHeight + 'px');
+window.addEventListener('resize', setHh); setHh();
 $('#back').addEventListener('click', () => { location.hash = '#/'; });
 
 function refresh() {
@@ -148,6 +180,7 @@ VIEWS.start = () => {
   let iv = null;  // intervalový start
   let ivcDefaulted = false;
   main.innerHTML = `
+    <div id="pinbox"></div>
     <div class="seg" id="disc">${Object.entries(DISCS).map(([k, v]) => `<button data-v="${k}">${v}</button>`).join('')}</div>
     <div class="seg" id="round"><button data-v="1">1. kolo</button><button data-v="2">2. kolo</button></div>
     <div class="card">
@@ -178,6 +211,7 @@ VIEWS.start = () => {
     <h3>Odstartováno</h3><div class="list" id="started"></div>
     <h3>Výsledné časy</h3><div class="list" id="times"></div>`;
 
+  pinInit('cas');
   const setSeg = () => {
     main.querySelectorAll('#disc button').forEach(b => b.classList.toggle('on', b.dataset.v === ui.disc));
     main.querySelectorAll('#round button').forEach(b => b.classList.toggle('on', +b.dataset.v === +ui.round));
@@ -274,6 +308,7 @@ VIEWS.start = () => {
 
   return {
     update(st) {
+      pinRender('cas');
       if (!st || !st.race) { $('#started').innerHTML = '<div class="muted">Vyber nebo založ závod.</div>'; $('#times').innerHTML = ''; return; }
       const runs = [...st.runs.values()].filter(r => r.disc === ui.disc && r.round === +ui.round);
       const started = st.starts.filter(s => s.ev.disc === ui.disc && s.ev.round === +ui.round).slice(-30).reverse();
@@ -294,6 +329,7 @@ VIEWS.cil = () => {
   keepAwake();
   const stopped = new Map(); // runKey -> čas zápisu (šedý řádek "dojela")
   main.innerHTML = `
+    <div id="pinbox"></div>
     <button class="big stop" id="blind">STOP bez čísla</button>
     <div class="muted small center">Zapíše čas hned, číslo posádky doplníš potom. Hodí se bez signálu.</div>
     <div id="unassigned"></div>
@@ -316,6 +352,7 @@ VIEWS.cil = () => {
     vibrate(80);
     toast(crew ? `CÍL ${crew} · ${fmtClock(t)}` : `Čas ${fmtClock(t)} – doplň číslo`);
   };
+  pinInit('cas');
   $('#blind').addEventListener('pointerdown', e => { e.preventDefault(); record('', null, now()); });
   $('#otherstop').addEventListener('pointerdown', e => {
     e.preventDefault(); const t = now();
@@ -359,6 +396,7 @@ VIEWS.cil = () => {
 
   return {
     update(st) {
+      pinRender('cas');
       if (!st || !st.race) { $('#course').innerHTML = '<div class="muted">Vyber závod.</div>'; return; }
       const t = Date.now();
       for (const [k, at] of stopped) if (t - at > 30000) stopped.delete(k);
@@ -396,24 +434,30 @@ VIEWS.branky = () => {
   let sel = ui.gateSel || null; // {crew, round}
   let tab = 'zapis';
   main.innerHTML = `
+    <div id="pinbox"></div>
     <div class="seg" id="tabs"><button data-v="zapis" class="on">Zápis</button><button data-v="soupis">Soupis</button></div>
     <div id="zapis">
-      <div class="chips big" id="oncourse"></div>
+      <div class="fixbar" id="fixbar">
+        <div class="chips scroll" id="oncourse"></div>
+        <div id="selline"></div>
+      </div>
+      <div id="gates"></div>
       <div class="card row">
         <input id="man" inputmode="numeric" placeholder="Posádka č.">
         <div class="seg sm" id="mround"><button data-v="1" class="on">1.</button><button data-v="2">2.</button></div>
-        <button class="btn" id="manok">Na trati</button>
+        <button class="btn" id="manok">Vybrat</button>
       </div>
-      <div id="gates"></div>
+      <p class="small muted center">Posádka chybí v liště? Zadej její číslo ručně.</p>
     </div>
     <div id="soupis" hidden></div>`;
   let mround = 1;
+  pinInit('branky');
   $('#tabs').onclick = e => { if (!e.target.dataset.v) return; tab = e.target.dataset.v; main.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.v === tab)); $('#zapis').hidden = tab !== 'zapis'; $('#soupis').hidden = tab !== 'soupis'; refresh(); };
   $('#mround').onclick = e => { if (!e.target.dataset.v) return; mround = +e.target.dataset.v; main.querySelectorAll('#mround button').forEach(b => b.classList.toggle('on', +b.dataset.v === mround)); };
-  const pick = s => { sel = s; ui.gateSel = s; saveUi(); refresh(); };
+  const pick = s => { sel = s; ui.gateSel = s; saveUi(); refresh(); window.scrollTo({ top: 0, behavior: 'smooth' }); };
   $('#manok').onclick = () => { const n = $('#man').value.trim(); if (n) { pick({ crew: n, round: mround }); $('#man').value = ''; } };
   $('#oncourse').onclick = e => { const c = e.target.closest('[data-crew]'); if (c) pick({ crew: c.dataset.crew, round: +c.dataset.round }); };
-  $('#gates').onclick = e => {
+  const onPen = e => {
     const st = needRace(); if (!st || !sel) return;
     const b = e.target.closest('[data-g]');
     if (b) { if (!guardWrite(st)) return; addEvent('pen', { race: cfg.race, round: sel.round, crew: sel.crew, gate: +b.dataset.g, v: +b.dataset.v }); vibrate(20); return; }
@@ -423,20 +467,31 @@ VIEWS.branky = () => {
       p.gates.forEach((v, i) => { if (v == null) addEvent('pen', { race: cfg.race, round: sel.round, crew: sel.crew, gate: i + 1, v: 0 }); });
     }
   };
+  $('#gates').onclick = onPen;
+  $('#selline').onclick = onPen;
   return {
     update(st) {
+      pinRender('branky');
       if (!st || !st.race) { $('#gates').innerHTML = '<div class="muted">Vyber závod.</div>'; return; }
       const runs = onCourse(st, 'slalom');
-      $('#oncourse').innerHTML = runs.length ? runs.map(r => `<span class="chip ${sel && sel.crew === r.crew && sel.round === r.round ? 'on' : ''}" data-crew="${esc(r.crew)}" data-round="${r.round}">${esc(r.crew)}<sup>${r.round}</sup></span>`).join('') : '<span class="muted">Na trati (slalom) nikdo není.</span>';
-      if (!sel) { $('#gates').innerHTML = '<div class="muted center">Vyber posádku nahoře.</div>'; }
-      else {
+      $('#oncourse').innerHTML = runs.length ? runs.map(r => `<span class="chip ${sel && sel.crew === r.crew && sel.round === r.round ? 'on' : ''}" data-crew="${esc(r.crew)}" data-round="${r.round}">${esc(r.crew)}<sup>${r.round}</sup></span>`).join('') : '<span class="muted small">Na trati (slalom) nikdo není.</span>';
+      if (!sel) {
+        $('#selline').innerHTML = '<div class="muted small">Vyber posádku v liště nahoře.</div>';
+        $('#gates').innerHTML = '';
+      } else {
         const p = penOf(st, sel.round, sel.crew);
-        $('#gates').innerHTML = `
-          <div class="card"><div class="sel">Posádka <b class="num">${esc(sel.crew)}</b> ${esc(crewName(st, sel.crew))} · <b>${sel.round}. kolo</b></div>
+        const live = runs.some(r => r.crew === sel.crew && r.round === sel.round);
+        // zafixovaný pruh: vždy vidět, kdo se zapisuje, i při posunu k bráně 10
+        $('#selline').innerHTML = `<div class="selfix">
+            <div class="selwho"><b class="num">${esc(sel.crew)}</b><sup>${sel.round}</sup> <span>${esc(crewName(st, sel.crew))}</span>
+              <div class="small ${live ? '' : 'muted'}">${sel.round}. kolo${live ? '' : ' · už není na trati'}</div></div>
+            <div class="selsum"><b>${p.sum} s</b><div class="small muted">${p.cnt}/${GATES}</div></div>
+            <button class="btn sm" id="rest" ${p.cnt === GATES ? 'disabled' : ''}>Zbytek 0</button>
+          </div>`;
+        $('#gates').innerHTML = `<div class="card">
           ${p.gates.map((v, i) => `<div class="gate"><span class="gn">${i + 1}</span>
             ${[0, 5, 50].map(x => `<button data-g="${i + 1}" data-v="${x}" class="pv p${x} ${v === x ? 'on' : ''}">${x}</button>`).join('')}</div>`).join('')}
-          <div class="pensum"><div class="big-n">${p.sum} s</div><div class="small muted">${p.touches}× dotek (5) · zapsáno ${p.cnt}/${GATES}</div>
-          <button class="btn" id="rest" ${p.cnt === GATES ? 'disabled' : ''}>Zbytek = 0</button></div></div>`;
+          <div class="small muted center">${p.touches}× dotek (5) · zapsáno ${p.cnt}/${GATES}</div></div>`;
       }
       if (tab === 'soupis') {
         const crews = new Set([...st.crews.keys(), ...[...st.pens.values()].map(p => String(p.crew))]);
@@ -451,16 +506,19 @@ VIEWS.branky = () => {
 VIEWS.mez = () => {
   keepAwake();
   main.innerHTML = `
+    <div id="pinbox"></div>
     <h3>Na trati (sjezd)</h3><div id="course" class="course"></div>
     <div class="card row"><input id="other" inputmode="numeric" placeholder="jiné č."><button class="btn stop" id="otherbtn">MEZIČAS</button></div>
     <h3>Zapsané mezičasy</h3><div class="list" id="splits"></div>
     <h3>Pořadí na mezičase</h3><div class="list" id="order"></div>`;
+  pinInit('cas');
   const rec = (crew, round, t) => { const st = needRace(); if (!st || !guardWrite(st)) return; addEvent('split', { race: cfg.race, crew: String(crew), round, t }); vibrate(60); toast(`Mezičas ${crew}`); };
   $('#course').addEventListener('pointerdown', e => { const b = e.target.closest('[data-split]'); if (!b) return; e.preventDefault(); rec(b.dataset.split, +b.dataset.round, now()); });
   $('#otherbtn').addEventListener('pointerdown', e => { e.preventDefault(); const t = now(); const n = $('#other').value.trim(); if (n) { rec(n, undefined, t); $('#other').value = ''; } });
   $('#splits').onclick = e => { const id = e.target.dataset.del; if (id && confirm('Smazat mezičas?')) addEvent('del', { race: cfg.race, ref: id }); };
   return {
     update(st) {
+      pinRender('cas');
       if (!st || !st.race) return;
       const runs = onCourse(st, 'sjezd').filter(r => !r.split);
       $('#course').innerHTML = runs.map(r => `<div class="crow"><div class="ci"><b class="num">${esc(r.crew)}</b> ${esc(crewName(st, r.crew))}<div class="small mono" data-run="${r.start}"></div></div><button class="stopb" data-split="${esc(r.crew)}" data-round="${r.round}">MEZIČAS</button></div>`).join('') || '<div class="muted">Nikdo na trati.</div>';
@@ -516,7 +574,7 @@ VIEWS.vysledky = () => {
     if (!cfg.api) return toast('Není nastavený server.', true);
     $('#gs').disabled = true;
     try {
-      const r = await apiPost({ a: 'export', pin: cfg.pin, race: cfg.race, name: st.race.name, tables: resultRows(st) });
+      const r = await apiPost({ a: 'export', pins: pins(), admin: cfg.admin, race: cfg.race, name: st.race.name, tables: resultRows(st) });
       $('#gslink').innerHTML = `<p><a href="${esc(r.url)}" target="_blank" rel="noopener">Otevřít tabulku</a></p>`;
     } catch (e) { toast('Export selhal: ' + e.message, true); }
     $('#gs').disabled = false;
@@ -564,7 +622,9 @@ VIEWS.admin = () => {
         <label class="btn">Načíst soubor CSV<input type="file" id="slfile" accept=".csv,.txt,text/csv" hidden></label>
         <p class="small muted">Umí i export startovky SVoČR (pořadí, kategorie, posádka, členové #…). Posádky se pak očíslují 1, 2, 3… v pořadí souboru.</p>
         <textarea id="sl" rows="10" placeholder="1;Kotva Plzeň A;Jan Novák;Petr Svoboda"></textarea><div id="slprev" class="small muted"></div><button class="btn" id="slsave">Uložit startovku</button></div>
-      <div class="card"><h3>PIN pro rozhodčí</h3><div class="row"><input id="newpin" placeholder="nový PIN (prázdný = bez PINu)"><button class="btn" id="pinsave">Nastavit</button></div></div>
+      <div class="card"><h3>PINy</h3><p class="small muted">Startér a cílař mají jiný PIN než brankoví rozhodčí. Prázdný PIN = role se nehlídá. Kód správce platí všude.</p>
+        <label class="small">Startér, cílař, mezičasy</label><div class="row"><input id="newpincas" inputmode="numeric" placeholder="PIN časomíry"><button class="btn" data-pinset="cas">Nastavit</button></div>
+        <label class="small">Brankoví rozhodčí</label><div class="row"><input id="newpinbranky" inputmode="numeric" placeholder="PIN rozhodčích"><button class="btn" data-pinset="branky">Nastavit</button></div></div>
       <div class="card"><h3>Odkazy</h3><div class="list small" id="links"></div></div>
     </div>`;
   $('#alog').onclick = async () => {
@@ -605,11 +665,12 @@ VIEWS.admin = () => {
     if (!crews.length) return toast('Startovka je prázdná.', true);
     addEvent('startlist', { race: cfg.race, crews }); toast(`Uloženo ${crews.length} posádek`);
   };
-  $('#pinsave').onclick = async () => {
+  main.querySelectorAll('[data-pinset]').forEach(b => b.onclick = async () => {
     if (!cfg.api) return toast('Bez serveru se PIN nehlídá.', true);
-    try { await apiPost({ a: 'setPin', admin: cfg.admin, pin: $('#newpin').value.trim() }); cfg.pin = $('#newpin').value.trim(); saveCfg(); toast('PIN nastaven'); }
-    catch (e) { toast(e.message, true); }
-  };
+    const role = b.dataset.pinset, v = $('#newpin' + role).value.trim();
+    try { await apiPost({ a: 'setPin', admin: cfg.admin, role, pin: v }); toast(v ? 'PIN nastaven' : 'PIN zrušen'); }
+    catch (e) { toast(e instanceof TypeError ? 'Bez spojení – zkus to znovu se signálem.' : e.message, true); }
+  });
   let lastRace = null;
   return {
     update(st) {
@@ -634,7 +695,8 @@ VIEWS.nastaveni = () => {
     <div class="card"><h3>Kdo jsem</h3><div class="row"><input id="who" value="${esc(cfg.who)}" placeholder="jméno a příjmení"><button class="btn" id="whosave">Uložit</button></div></div>
     <div class="card"><h3>Server</h3><p class="small muted">Adresa webové aplikace Google Apps Script (končí na /exec). Bez ní aplikace funguje jen v tomto telefonu.</p>
       <input id="api" value="${esc(cfg.api)}" placeholder="https://script.google.com/macros/s/…/exec">
-      <input id="pin" value="${esc(cfg.pin)}" placeholder="PIN od organizátora" inputmode="numeric">
+      <label class="small">PIN startér / cílař</label><input id="pincas" value="${esc(cfg.pinCas)}" placeholder="PIN časomíry" inputmode="numeric">
+      <label class="small">PIN brankový rozhodčí</label><input id="pinbranky" value="${esc(cfg.pinBranky)}" placeholder="PIN rozhodčích" inputmode="numeric">
       <button class="btn" id="apisave">Uložit a připojit</button>
       <p class="small" id="tinfo"></p></div>
     <div class="card"><h3>Záloha a přenos bez internetu</h3>
@@ -644,7 +706,7 @@ VIEWS.nastaveni = () => {
     <p class="small muted center">Zařízení ${esc(cfg.dev)} · verze ${window.APP_VERSION || ''}</p>`;
   $('#whosave').onclick = () => { cfg.who = $('#who').value.trim(); saveCfg(); toast('Uloženo'); renderChrome(); };
   $('#apisave').onclick = async () => {
-    cfg.api = $('#api').value.trim(); cfg.pin = $('#pin').value.trim(); status.error = ''; saveCfg();
+    cfg.api = $('#api').value.trim(); cfg.pinCas = $('#pincas').value.trim(); cfg.pinBranky = $('#pinbranky').value.trim(); status.error = ''; status.pinNeed = {}; saveCfg();
     if (!cfg.api) return refresh();
     try { await timeSync(); await sync(); toast(status.error ? 'Chyba: ' + status.error : 'Připojeno', !!status.error); } catch (e) { toast('Nelze se připojit: ' + e.message, true); }
   };

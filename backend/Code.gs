@@ -4,7 +4,8 @@
  * Server jen ukládá a rozesílá zápisy (události) z telefonů. Výsledky počítá
  * aplikace v telefonu. Data jsou v Google Tabulce, ke které je skript vázaný:
  *   list "Události" – každý zápis jeden řádek (pořadí, id, JSON, čas serveru)
- *   list "Nastavení" – PIN pro rozhodčí a ADMIN kód správce
+ *   list "Nastavení" – PIN_CAS (startér, cílař, mezičasy), PIN_BRANKY (brankoví
+ *                      rozhodčí) a ADMIN (kód správce, platí i místo obou PINů)
  *
  * Nasazení: viz README.md v repozitáři.
  */
@@ -12,6 +13,15 @@
 const SHEET_EV = 'Události';
 const SHEET_CFG = 'Nastavení';
 const ADMIN_TYPES = ['race', 'race.del', 'startlist'];
+const PIN_KEYS = { cas: 'PIN_CAS', branky: 'PIN_BRANKY' };
+
+/** Role, která smí zápis poslat: admin / cas / branky (stejně jako roleOf v js/core.js). */
+function roleOf_(ev) {
+  if (ADMIN_TYPES.indexOf(ev.type) >= 0) return 'admin';
+  if (ev.type === 'del') return ev.role === 'branky' ? 'branky' : (ev.role === 'admin' ? 'admin' : 'cas');
+  if (ev.type === 'pen') return 'branky';
+  return 'cas';
+}
 const PULL_LIMIT = 1500;
 const EXPORT_FOLDER = 'Měření SVoČR';
 
@@ -55,7 +65,7 @@ function setup() {
   let c = ss.getSheetByName(SHEET_CFG);
   if (!c) {
     c = ss.insertSheet(SHEET_CFG);
-    c.getRange(1, 1, 3, 2).setValues([['klíč', 'hodnota'], ['PIN', ''], ['ADMIN', String(Math.floor(100000 + Math.random() * 900000))]]);
+    c.getRange(1, 1, 4, 2).setValues([['klíč', 'hodnota'], ['PIN_CAS', ''], ['PIN_BRANKY', ''], ['ADMIN', String(Math.floor(100000 + Math.random() * 900000))]]);
     c.getRange('B:B').setNumberFormat('@');
   }
   const def = ss.getSheetByName('List 1') || ss.getSheetByName('Sheet1');
@@ -74,6 +84,7 @@ function getCfg_(key) {
   const sh = ss_().getSheetByName(SHEET_CFG);
   const vals = sh.getDataRange().getValues();
   for (const r of vals) if (String(r[0]).trim().toUpperCase() === key) return String(r[1]).trim();
+  if (key === 'PIN_CAS') return getCfg_('PIN'); // starší list Nastavení měl jen jeden PIN
   return '';
 }
 function setCfg_(key, value) {
@@ -106,28 +117,53 @@ function doPost(e) {
     ensure_();
     if (body.a === 'push') return json_(push_(body));
     if (body.a === 'checkAdmin') { checkAdmin_(body.admin); return json_({ ok: true }); }
-    if (body.a === 'setPin') { checkAdmin_(body.admin); setCfg_('PIN', body.pin || ''); return json_({ ok: true }); }
-    if (body.a === 'export') { checkPin_(body.pin); return json_(exportRace_(body)); }
+    if (body.a === 'checkPin') { if (!pinOk_(body.role, body.pin)) throw new Error('Špatný PIN.'); return json_({ ok: true }); }
+    if (body.a === 'setPin') {
+      checkAdmin_(body.admin);
+      const key = PIN_KEYS[body.role]; if (!key) throw new Error('Neznámá role');
+      setCfg_(key, body.pin || '');
+      return json_({ ok: true });
+    }
+    if (body.a === 'export') {
+      const p = body.pins || {};
+      if (!pinOk_('cas', p.cas) && !pinOk_('branky', p.branky) && !adminOk_(body.admin)) throw new Error('Špatný PIN.');
+      return json_(exportRace_(body));
+    }
     return json_({ error: 'Neznámá akce' });
   } catch (err) {
     return json_({ error: String(err.message || err) });
   }
 }
 
-function checkPin_(pin) {
-  const want = getCfg_('PIN');
-  if (want && String(pin || '') !== want) throw new Error('Kód už neplatí, zadej nový PIN.');
+function adminOk_(code) {
+  const want = getCfg_('ADMIN');
+  return !!want && String(code || '') === want;
 }
 function checkAdmin_(code) {
-  const want = getCfg_('ADMIN');
-  if (!want || String(code || '') !== want) throw new Error('Špatný kód správce.');
+  if (!adminOk_(code)) throw new Error('Špatný kód správce.');
+}
+/** Prázdný PIN v Nastavení = role se nehlídá. Kód správce platí za kteroukoli roli. */
+function pinOk_(role, pin) {
+  const key = PIN_KEYS[role]; if (!key) return false;
+  const want = getCfg_(key);
+  return !want || String(pin || '') === want;
 }
 
 function push_(body) {
-  const events = (body.events || []).filter(ev => ev && ev.id && ev.type);
-  if (!events.length) return { ok: true, accepted: 0, now: Date.now() };
-  checkPin_(body.pin);
-  if (events.some(ev => ADMIN_TYPES.indexOf(ev.type) >= 0)) checkAdmin_(body.admin);
+  const all = (body.events || []).filter(ev => ev && ev.id && ev.type);
+  if (!all.length) return { ok: true, accepted: 0, done: [], now: Date.now() };
+  const pins = body.pins || { cas: body.pin, branky: body.pin }; // starší klient posílal jeden PIN
+  const isAdmin = adminOk_(body.admin);
+  const allowed = {};
+  const rejected = {};
+  const events = all.filter(ev => {
+    const role = roleOf_(ev);
+    if (!(role in allowed)) allowed[role] = isAdmin || (role !== 'admin' && pinOk_(role, pins[role]));
+    if (!allowed[role]) rejected[role] = (rejected[role] || 0) + 1;
+    return allowed[role];
+  });
+  const done = events.map(ev => ev.id);
+  if (!events.length) return { ok: true, accepted: 0, done: done, rejected: rejected, now: Date.now() };
 
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
@@ -146,7 +182,7 @@ function push_(body) {
     if (rows.length) {
       sh.getRange(last + 1, 1, rows.length, 4).setNumberFormat('@').setValues(rows);
     }
-    return { ok: true, accepted: rows.length, now: Date.now() };
+    return { ok: true, accepted: rows.length, done: done, rejected: rejected, now: Date.now() };
   } finally {
     lock.releaseLock();
   }
