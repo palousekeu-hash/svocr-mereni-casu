@@ -1,0 +1,332 @@
+// Jádro: úložiště událostí, synchronizace se serverem, čas a výpočet výsledků.
+// Všechny zápisy jsou neměnné události (append-only). Díky tomu se dají bezpečně
+// slučovat z více telefonů, i když byly chvíli offline.
+
+const LS_EV = 'svm.events';
+const LS_OUT = 'svm.outbox';
+const LS_CFG = 'svm.cfg';
+const LS_CUR = 'svm.cursor';
+
+export const DISCS = { slalom: 'Slalom', sprint: 'Sprint', sjezd: 'Sjezd' };
+export const GATES = 10;
+export const CATS = [
+  [1, 10, 'Muži'], [11, 19, 'Ženy'], [20, 29, 'Junioři'], [30, 39, 'Juniorky'],
+  [51, 59, 'Starší žáci'], [60, 69, 'Mladší žáci'],
+];
+export const ADMIN_TYPES = ['race', 'race.del', 'startlist'];
+const TOL = 1.5; // s – tolerance shody cílařů
+const ON_COURSE_MAX = 3 * 3600 * 1000;
+
+function load(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } }
+function save(k, v) { localStorage.setItem(k, JSON.stringify(v)); }
+
+export const cfg = Object.assign({ api: '', pin: '', who: '', admin: '', offset: 0, offsetErr: null, offsetAt: 0, race: '', dev: '' }, load(LS_CFG, {}));
+if (!cfg.dev) cfg.dev = uid();
+export function saveCfg() { save(LS_CFG, cfg); }
+saveCfg();
+
+let events = load(LS_EV, {});
+let outbox = load(LS_OUT, []);
+let cursor = load(LS_CUR, 0);
+const listeners = new Set();
+export const status = { online: navigator.onLine, syncing: false, lastSync: 0, error: '' };
+
+export function uid() {
+  if (crypto.randomUUID) return crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+  return Math.random().toString(36).slice(2) + Date.now().toString(36);
+}
+export function onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); }
+function emit() { listeners.forEach(fn => { try { fn(); } catch (e) { console.error(e); } }); }
+function persist() { save(LS_EV, events); save(LS_OUT, outbox); save(LS_CUR, cursor); }
+
+// ---------- čas ----------
+export const now = () => Date.now() + (cfg.offset || 0);
+
+export async function timeSync() {
+  if (!cfg.api) return;
+  let best = null;
+  for (let i = 0; i < 5; i++) {
+    const t0 = Date.now();
+    const r = await apiGet({ a: 'time' });
+    const t1 = Date.now();
+    const rtt = t1 - t0;
+    if (!best || rtt < best.rtt) best = { rtt, off: r.now - (t0 + t1) / 2 };
+  }
+  cfg.offset = Math.round(best.off);
+  cfg.offsetErr = Math.round(best.rtt / 2);
+  cfg.offsetAt = Date.now();
+  saveCfg(); emit();
+}
+
+// ---------- události ----------
+export function allEvents() { return Object.values(events); }
+
+export function addEvent(type, data) {
+  const ev = Object.assign({ id: uid(), type, at: now(), who: cfg.who || '', dev: cfg.dev }, data);
+  if (type === 'race') ev.race = ev.id;
+  events[ev.id] = ev;
+  outbox.push(ev.id);
+  persist(); emit();
+  sync();
+  return ev;
+}
+
+export function importEvents(list) {
+  let n = 0;
+  for (const ev of list) {
+    if (!ev || !ev.id || !ev.type || events[ev.id]) continue;
+    events[ev.id] = ev; outbox.push(ev.id); n++;
+  }
+  persist(); emit(); sync();
+  return n;
+}
+export function exportEvents() { return allEvents().sort((a, b) => a.at - b.at); }
+export function pendingCount() { return outbox.length; }
+export function resetLocal() { events = {}; outbox = []; cursor = 0; persist(); emit(); }
+
+// ---------- server (Google Apps Script) ----------
+async function apiGet(params) {
+  const u = new URL(cfg.api);
+  Object.entries(params).forEach(([k, v]) => u.searchParams.set(k, v));
+  const r = await fetch(u, { cache: 'no-store' });
+  const j = await r.json();
+  if (j.error) throw new Error(j.error);
+  return j;
+}
+export async function apiPost(body) {
+  // text/plain = "simple request", Apps Script tak nepotřebuje CORS preflight
+  const r = await fetch(cfg.api, { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'text/plain;charset=utf-8' } });
+  const j = await r.json();
+  if (j.error) throw new Error(j.error);
+  return j;
+}
+
+let syncP = null;
+export function sync() {
+  if (!cfg.api) return Promise.resolve();
+  if (syncP) return syncP;
+  syncP = (async () => {
+    status.syncing = true; emit();
+    try {
+      while (outbox.length) {
+        const ids = outbox.slice(0, 100);
+        const batch = ids.map(id => events[id]).filter(Boolean);
+        await apiPost({ a: 'push', pin: cfg.pin, admin: cfg.admin, events: batch });
+        outbox = outbox.filter(id => !ids.includes(id));
+        persist();
+      }
+      for (let guard = 0; guard < 50; guard++) {
+        const r = await apiGet({ a: 'pull', since: cursor });
+        for (const ev of r.events) events[ev.id] = ev;
+        cursor = r.cursor;
+        persist();
+        if (!r.more) break;
+      }
+      status.error = ''; status.online = true; status.lastSync = Date.now();
+      if (!cfg.offsetAt || Date.now() - cfg.offsetAt > 10 * 60 * 1000) await timeSync().catch(() => {});
+    } catch (e) {
+      status.error = String(e.message || e);
+      if (/PIN/i.test(status.error)) status.pinBad = true;
+    } finally {
+      status.syncing = false; syncP = null; emit();
+    }
+  })();
+  return syncP;
+}
+window.addEventListener('online', () => { status.online = true; sync(); emit(); });
+window.addEventListener('offline', () => { status.online = false; emit(); });
+
+// ---------- odvozený stav ----------
+export function races() {
+  const del = new Set();
+  const list = [];
+  for (const ev of allEvents()) {
+    if (ev.type === 'race') list.push(ev);
+    if (ev.type === 'race.del') del.add(ev.ref);
+  }
+  return list.filter(r => !del.has(r.id)).sort((a, b) => b.at - a.at).map(r => ({ id: r.id, name: r.name, at: r.at }));
+}
+
+export function catOf(n) {
+  n = +n;
+  for (const [a, b, name] of CATS) if (n >= a && n <= b) return name;
+  return 'Ostatní';
+}
+export const runKey = (disc, round, crew) => `${disc}|${round}|${crew}`;
+
+const byAt = (a, b) => a.at - b.at || (a.id < b.id ? -1 : 1);
+
+export function derive(raceId) {
+  const evs = allEvents().filter(e => e.race === raceId).sort(byAt);
+  const deleted = new Set(evs.filter(e => e.type === 'del').map(e => e.ref));
+  const live = evs.filter(e => !deleted.has(e.id));
+  const st = {
+    race: races().find(r => r.id === raceId) || null,
+    crews: new Map(), closed: false, runs: new Map(), starts: [], finishes: [], unassigned: [],
+    pens: new Map(), dnfs: [], splits: [], fixes: [],
+  };
+  for (const e of live) {
+    if (e.type === 'startlist') { st.crews = new Map(e.crews.map(c => [String(c.n), c])); }
+    if (e.type === 'close') st.closed = true;
+    if (e.type === 'reopen') st.closed = false;
+  }
+  // starty – poslední platný start posádky v daném kole
+  for (const e of live.filter(e => e.type === 'start')) {
+    for (const c of e.crews) {
+      const k = runKey(e.disc, e.round, c);
+      st.runs.set(k, { key: k, disc: e.disc, round: e.round, crew: String(c), start: e.t, startEv: e, finishes: [], dnf: null, fix: null, split: null });
+      st.starts.push({ ev: e, crew: String(c) });
+    }
+  }
+  const runForCrewAt = (crew, t) => {
+    let best = null;
+    for (const r of st.runs.values()) if (r.crew === String(crew) && r.start <= t && (!best || r.start > best.start)) best = r;
+    return best;
+  };
+  // dodatečné přiřazení čísla k "STOP bez čísla"
+  const assign = new Map();
+  for (const e of live.filter(e => e.type === 'assign')) assign.set(e.ref, e);
+  for (const e of live.filter(e => e.type === 'finish')) {
+    const a = assign.get(e.id);
+    const crew = a ? a.crew : e.crew;
+    const f = { ev: e, t: e.t, crew: crew ? String(crew) : '', who: e.who, dev: e.dev, assignEv: a || null };
+    st.finishes.push(f);
+    if (!crew) { st.unassigned.push(f); continue; }
+    let run = null;
+    const disc = a ? a.disc : e.disc, round = a ? a.round : e.round;
+    if (disc && round) run = st.runs.get(runKey(disc, round, crew));
+    if (!run) run = runForCrewAt(crew, e.t);
+    if (run) { f.run = run.key; run.finishes.push(f); }
+  }
+  for (const e of live.filter(e => e.type === 'dnf')) {
+    const r = st.runs.get(runKey(e.disc, e.round, e.crew)); if (r) r.dnf = e; st.dnfs.push(e);
+  }
+  for (const e of live.filter(e => e.type === 'fix')) {
+    const r = st.runs.get(runKey(e.disc, e.round, e.crew)); if (r) r.fix = e; st.fixes.push(e);
+  }
+  for (const e of live.filter(e => e.type === 'split')) {
+    const r = st.runs.get(runKey('sjezd', e.round || 1, e.crew)) || runForCrewAt(e.crew, e.t);
+    if (r) { r.split = e; } st.splits.push(e);
+  }
+  for (const e of live.filter(e => e.type === 'pen')) st.pens.set(`${e.round}|${e.crew}|${e.gate}`, e);
+
+  for (const r of st.runs.values()) computeRun(r);
+  return st;
+}
+
+export function computeRun(r) {
+  // jeden zápis na cílaře (poslední)
+  const per = new Map();
+  for (const f of r.finishes) per.set(f.dev + '|' + f.who, f);
+  const fs = [...per.values()].sort((a, b) => a.t - b.t);
+  r.judges = fs;
+  r.n = fs.length;
+  r.spread = fs.length > 1 ? (fs[fs.length - 1].t - fs[0].t) / 1000 : 0;
+  let used = fs;
+  if (fs.length >= 3) {
+    const ts = fs.map(f => f.t).sort((a, b) => a - b);
+    const med = ts[Math.floor(ts.length / 2)];
+    used = fs.filter(f => Math.abs(f.t - med) <= TOL * 1000);
+    if (!used.length) used = fs;
+  }
+  r.used = used.length;
+  r.finish = used.length ? used.reduce((s, f) => s + f.t, 0) / used.length : null;
+  r.time = r.finish != null ? Math.max(0, (r.finish - r.start) / 1000) : null;
+  if (r.fix) r.time = r.fix.sec;
+  r.done = r.time != null || !!r.dnf;
+  return r;
+}
+
+export function penOf(st, round, crew) {
+  let sum = 0, cnt = 0, touches = 0;
+  const gates = [];
+  for (let g = 1; g <= GATES; g++) {
+    const p = st.pens.get(`${round}|${crew}|${g}`);
+    gates.push(p ? p.v : null);
+    if (p) { sum += +p.v; cnt++; if (+p.v === 5) touches++; }
+  }
+  return { sum, cnt, touches, gates };
+}
+
+export function onCourse(st, disc) {
+  const t = now();
+  return [...st.runs.values()]
+    .filter(r => (!disc || r.disc === disc) && !r.done && r.start <= t + 60000 && t - r.start < ON_COURSE_MAX)
+    .sort((a, b) => a.start - b.start);
+}
+
+// Výsledkové tabulky podle disciplíny a kategorie
+export function results(st, disc) {
+  const crews = new Map();
+  for (const r of st.runs.values()) {
+    if (r.disc !== disc) continue;
+    if (!crews.has(r.crew)) crews.set(r.crew, { crew: r.crew, rounds: {} });
+    crews.get(r.crew).rounds[r.round] = r;
+  }
+  const rows = [];
+  for (const c of crews.values()) {
+    const info = st.crews.get(c.crew) || {};
+    const row = { crew: c.crew, name: info.name || '', members: info.members || [], cat: catOf(c.crew), r: {}, total: null, dnf: false, partial: false };
+    for (const rd of [1, 2]) {
+      const r = c.rounds[rd];
+      if (!r) continue;
+      const pen = disc === 'slalom' ? penOf(st, rd, c.crew) : null;
+      const tot = r.dnf ? null : (r.time != null ? r.time + (pen ? pen.sum : 0) : null);
+      row.r[rd] = { time: r.time, pen: pen ? pen.sum : null, total: tot, dnf: !!r.dnf, spread: r.spread, n: r.n, split: r.split ? (r.split.t - r.start) / 1000 : null };
+    }
+    const vals = Object.values(row.r);
+    if (disc === 'sprint') {
+      if (vals.some(v => v.dnf)) row.dnf = true;
+      else if (vals.length && vals.every(v => v.total != null)) { row.total = vals.reduce((s, v) => s + v.total, 0); row.partial = vals.length < 2; }
+    } else {
+      const ok = vals.filter(v => v.total != null).map(v => v.total);
+      if (ok.length) row.total = Math.min(...ok); else if (vals.some(v => v.dnf)) row.dnf = true;
+    }
+    rows.push(row);
+  }
+  const cats = new Map();
+  for (const row of rows) { if (!cats.has(row.cat)) cats.set(row.cat, []); cats.get(row.cat).push(row); }
+  const order = [...CATS.map(c => c[2]), 'Ostatní'];
+  const out = [];
+  for (const name of order) {
+    const list = cats.get(name); if (!list) continue;
+    list.sort((a, b) => {
+      // částečné výsledky sprintu (jen 1 kolo) za kompletními
+      const ka = a.total == null ? 2 : (a.partial ? 1 : 0), kb = b.total == null ? 2 : (b.partial ? 1 : 0);
+      return ka - kb || (a.total ?? 0) - (b.total ?? 0) || (+a.crew - +b.crew);
+    });
+    let place = 0;
+    list.forEach(r => { r.place = r.total != null && !r.partial ? ++place : null; });
+    out.push({ cat: name, rows: list });
+  }
+  return out;
+}
+
+// ---------- formátování ----------
+export function fmtSec(s, dec = 2) {
+  if (s == null || isNaN(s)) return '–';
+  const neg = s < 0; s = Math.abs(s);
+  s = Math.round(s * 10 ** dec) / 10 ** dec;
+  const m = Math.floor(s / 60), sec = s - m * 60;
+  const ss = sec.toFixed(dec).padStart(dec ? 3 + dec : 2, '0');
+  return ((neg ? '-' : '') + (m ? `${m}:${ss}` : ss.replace(/^0(?=\d)/, ''))).replace('.', ',');
+}
+export function fmtClock(t, dec = 1) {
+  const d = new Date(t);
+  const p = n => String(n).padStart(2, '0');
+  let s = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  if (dec) s += ',' + String(Math.floor(d.getMilliseconds() / (dec === 1 ? 100 : 10))).padStart(dec, '0');
+  return s;
+}
+export function parseStartlist(text) {
+  const out = [];
+  for (const line of text.split(/\r?\n/)) {
+    const l = line.trim(); if (!l) continue;
+    let parts = l.split(/[;\t]/).map(s => s.trim());
+    if (parts.length === 1) { const m = l.match(/^(\d+)\s+(.*)$/); parts = m ? [m[1], m[2]] : [l]; }
+    const n = parts[0].replace(/\D/g, '');
+    if (!n) continue;
+    out.push({ n, name: parts[1] || '', members: parts.slice(2, 7).filter(Boolean) });
+  }
+  return out;
+}

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0b5cab">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Měření času SVoČR</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/app.css">
+<script>window.APP_VERSION = '0.1.0';</script>
+</head>
+<body>
+<header>
+  <button id="back" class="hb" aria-label="Zpět" hidden>‹</button>
+  <h1 id="title">Měření času</h1>
+  <button id="sync" class="sync">…</button>
+</header>
+<div class="racebar"><select id="race" aria-label="Závod"></select></div>
+<main id="main"></main>
+<footer><button id="who" class="whochip"></button></footer>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

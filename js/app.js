@@ -1,0 +1,644 @@
+import {
+  cfg, saveCfg, status, onChange, addEvent, sync, timeSync, races, derive, onCourse, results, penOf,
+  DISCS, GATES, catOf, fmtSec, fmtClock, now, parseStartlist, pendingCount, exportEvents, importEvents,
+  resetLocal, apiPost, ADMIN_TYPES,
+} from './core.js';
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const main = $('#main');
+
+const ROLES = {
+  start: { title: 'Startér', icon: '▶' },
+  cil: { title: 'Cílař', icon: '■' },
+  branky: { title: 'Brankový rozhodčí', icon: '⛳' },
+  mez: { title: 'Mezičasy', icon: '◐' },
+  vysledky: { title: 'Výsledky', icon: '☰' },
+  tv: { title: 'Monitor', icon: '▣' },
+  admin: { title: 'Správce', icon: '⚙' },
+  nastaveni: { title: 'Nastavení', icon: '✎' },
+};
+
+let view = null; // { update(st), destroy() }
+let ui = JSON.parse(sessionStorage.getItem('svm.ui') || '{}');
+const saveUi = () => sessionStorage.setItem('svm.ui', JSON.stringify(ui));
+ui.disc ||= 'slalom'; ui.round ||= 1;
+
+// ---------- pomocné ----------
+function toast(msg, bad) {
+  const t = document.createElement('div');
+  t.className = 'toast' + (bad ? ' bad' : '');
+  t.textContent = msg;
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 2200);
+}
+function vibrate(ms = 40) { try { navigator.vibrate && navigator.vibrate(ms); } catch {} }
+let actx = null;
+function beep(freq = 880, dur = 0.15) {
+  try {
+    actx ||= new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.frequency.value = freq; o.connect(g); g.connect(actx.destination);
+    g.gain.setValueAtTime(0.4, actx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, actx.currentTime + dur);
+    o.start(); o.stop(actx.currentTime + dur);
+  } catch {}
+}
+let wakeLock = null;
+async function keepAwake() {
+  try { if ('wakeLock' in navigator && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => wakeLock = null); } } catch {}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { keepAwake(); sync(); } });
+
+function crewName(st, n) { const c = st.crews.get(String(n)); return c && c.name ? c.name : ''; }
+function needRace() {
+  const st = cfg.race ? derive(cfg.race) : null;
+  if (!st || !st.race) return null;
+  return st;
+}
+function guardWrite(st) {
+  if (!cfg.who) { askName(); return false; }
+  if (st && st.closed) { toast('Závod je uzavřený.', true); return false; }
+  return true;
+}
+function askName() {
+  const n = prompt('Tvoje jméno a příjmení (ukládá se ke každému zápisu):', cfg.who || '');
+  if (n && n.trim()) { cfg.who = n.trim(); saveCfg(); renderChrome(); }
+}
+
+// ---------- hlavička ----------
+function renderChrome() {
+  const rs = races();
+  if (cfg.race && !rs.find(r => r.id === cfg.race)) { cfg.race = ''; saveCfg(); }
+  if (!cfg.race && rs[0]) { cfg.race = rs[0].id; saveCfg(); }
+  const sel = $('#race');
+  sel.innerHTML = rs.length ? rs.map(r => `<option value="${r.id}" ${r.id === cfg.race ? 'selected' : ''}>${esc(r.name)}</option>`).join('') : '<option value="">— žádný závod —</option>';
+  const pend = pendingCount();
+  const s = $('#sync');
+  let cls = 'ok', txt = '';
+  if (!cfg.api) { cls = 'warn'; txt = 'jen v telefonu'; }
+  else if (status.error) { cls = 'bad'; txt = (pend ? `offline · ${pend} čeká` : 'offline'); }
+  else if (status.syncing) { cls = 'ok'; txt = 'synchronizuji…'; }
+  else { txt = pend ? `${pend} čeká` : 'online'; }
+  if (cfg.api && cfg.offsetAt) txt += ` · ±${cfg.offsetErr ?? '?'} ms`;
+  s.className = 'sync ' + cls; s.textContent = txt;
+  s.title = status.error || '';
+  $('#who').textContent = cfg.who ? '👤 ' + cfg.who + ' ✎' : '👤 zadej jméno ✎';
+}
+$('#race').addEventListener('change', e => { cfg.race = e.target.value; saveCfg(); route(); });
+$('#who').addEventListener('click', askName);
+$('#sync').addEventListener('click', () => { sync(); timeSync().then(() => toast('Čas synchronizován')).catch(e => toast('Nelze synchronizovat: ' + e.message, true)); });
+
+// ---------- router ----------
+function route() {
+  const name = (location.hash.replace(/^#\/?/, '').split('?')[0]) || '';
+  if (view && view.destroy) view.destroy();
+  view = null;
+  document.body.dataset.view = name || 'home';
+  $('#title').textContent = ROLES[name]?.title || 'Měření času';
+  $('#back').hidden = !name;
+  const fn = VIEWS[name] || VIEWS[''];
+  main.innerHTML = '';
+  view = fn() || null;
+  renderChrome();
+  refresh();
+}
+window.addEventListener('hashchange', route);
+$('#back').addEventListener('click', () => { location.hash = '#/'; });
+
+function refresh() {
+  renderChrome();
+  if (view && view.update) view.update(cfg.race ? derive(cfg.race) : null);
+}
+let rq = false;
+onChange(() => { if (rq) return; rq = true; requestAnimationFrame(() => { rq = false; refresh(); }); });
+
+// běžící časy
+setInterval(() => {
+  const t = now();
+  document.querySelectorAll('[data-run]').forEach(el => { el.textContent = fmtSec((t - +el.dataset.run) / 1000, 1); });
+  document.querySelectorAll('[data-clock]').forEach(el => { el.textContent = fmtClock(t, 0); });
+}, 100);
+// pravidelná synchronizace
+setInterval(() => sync(), 4000);
+
+// ---------- seznam rolí ----------
+const VIEWS = {};
+VIEWS[''] = () => {
+  main.innerHTML = `
+    <div class="roles">
+      ${['start', 'cil', 'branky', 'mez', 'vysledky', 'tv', 'admin', 'nastaveni'].map(k => `
+        <a class="role" href="#/${k}"><span class="ri">${ROLES[k].icon}</span><span>${ROLES[k].title}</span></a>`).join('')}
+    </div>
+    <div id="homeinfo" class="muted small center"></div>`;
+  return {
+    update() {
+      const msg = [];
+      if (!cfg.api) msg.push('Aplikace zatím není napojená na server – zápisy zůstávají jen v tomto telefonu. Napojení nastavíš v <a href="#/nastaveni">Nastavení</a>.');
+      if (!races().length) msg.push('Zatím tu není žádný závod. Založí ho správce.');
+      $('#homeinfo').innerHTML = msg.map(m => `<p>${m}</p>`).join('');
+    },
+  };
+};
+
+// ---------- startér ----------
+VIEWS.start = () => {
+  keepAwake();
+  let queue = []; // hromadný start
+  let iv = null;  // intervalový start
+  main.innerHTML = `
+    <div class="seg" id="disc">${Object.entries(DISCS).map(([k, v]) => `<button data-v="${k}">${v}</button>`).join('')}</div>
+    <div class="seg" id="round"><button data-v="1">1. kolo</button><button data-v="2">2. kolo</button></div>
+    <div class="card">
+      <div class="chips" id="queue"></div>
+      <div class="row">
+        <input id="bib" inputmode="numeric" pattern="[0-9]*" placeholder="č. posádky" autocomplete="off">
+        <button class="btn" id="add" title="přidat do hromadného startu">+</button>
+      </div>
+      <div class="muted small" id="bibname">&nbsp;</div>
+      <button class="big go" id="go">START</button>
+    </div>
+    <details class="card" id="ivcard">
+      <summary>Intervalový start</summary>
+      <div class="grid2">
+        <label>Interval<select id="ivs">${[30, 45, 60, 90, 120, 150, 180].map(s => `<option value="${s}" ${s === 60 ? 'selected' : ''}>${fmtSec(s, 0)}</option>`).join('')}</select></label>
+        <label>Mezi kategoriemi<select id="ivc">${[0, 60, 120, 180, 300].map(s => `<option value="${s}" ${s === 120 ? 'selected' : ''}>${s ? fmtSec(s, 0) : 'stejně'}</option>`).join('')}</select></label>
+        <label>Začít v<input id="ivat" placeholder="hh:mm:ss" inputmode="numeric"></label>
+        <label>&nbsp;<button class="btn go" id="ivgo">ZAHÁJIT START</button></label>
+      </div>
+      <div id="ivrun" hidden>
+        <div class="count" id="ivcount">–</div>
+        <div class="center" id="ivnext"></div>
+        <div class="row"><input id="ivchg" inputmode="numeric" placeholder="změnit č."><button class="btn" id="ivskip">Přeskočit</button><button class="btn bad" id="ivstop">Zastavit</button></div>
+        <div id="ivplan" class="list small"></div>
+        <div id="ivskipped" class="chips"></div>
+      </div>
+    </details>
+    <h3>Odstartováno</h3><div class="list" id="started"></div>
+    <h3>Výsledné časy</h3><div class="list" id="times"></div>`;
+
+  const setSeg = () => {
+    main.querySelectorAll('#disc button').forEach(b => b.classList.toggle('on', b.dataset.v === ui.disc));
+    main.querySelectorAll('#round button').forEach(b => b.classList.toggle('on', +b.dataset.v === +ui.round));
+  };
+  $('#disc').onclick = e => { if (e.target.dataset.v) { ui.disc = e.target.dataset.v; saveUi(); setSeg(); refresh(); } };
+  $('#round').onclick = e => { if (e.target.dataset.v) { ui.round = +e.target.dataset.v; saveUi(); setSeg(); refresh(); } };
+  setSeg();
+
+  const bib = $('#bib');
+  const st0 = () => needRace();
+  bib.oninput = () => { const st = st0(); $('#bibname').textContent = st && bib.value ? (crewName(st, bib.value) || ' ') : ' '; };
+  const renderQueue = () => { $('#queue').innerHTML = queue.map(n => `<span class="chip">${esc(n)} <b data-rm="${esc(n)}">×</b></span>`).join(''); };
+  $('#queue').onclick = e => { const n = e.target.dataset.rm; if (n) { queue = queue.filter(q => q !== n); renderQueue(); } };
+  $('#add').onclick = () => { const n = bib.value.trim(); if (n && !queue.includes(n)) queue.push(n); bib.value = ''; bib.focus(); renderQueue(); };
+  bib.onkeydown = e => { if (e.key === 'Enter') $('#add').click(); };
+
+  const doStart = (crews, t) => {
+    const st = st0(); if (!st) return toast('Vyber závod.', true);
+    if (!guardWrite(st)) return;
+    addEvent('start', { race: cfg.race, disc: ui.disc, round: +ui.round, crews, t });
+    vibrate(80);
+    toast(`START ${crews.join(', ')} · ${fmtClock(t)}`);
+  };
+  // pointerdown = přesnější okamžik než click
+  $('#go').addEventListener('pointerdown', e => {
+    e.preventDefault();
+    const t = now();
+    const crews = [...queue]; const n = bib.value.trim(); if (n && !crews.includes(n)) crews.push(n);
+    if (!crews.length) return toast('Zadej číslo posádky.', true);
+    doStart(crews, t); queue = []; bib.value = ''; renderQueue(); bib.oninput();
+  });
+  $('#started').onclick = e => {
+    const id = e.target.dataset.del;
+    if (id && confirm('Smazat tento start?')) addEvent('del', { race: cfg.race, ref: id });
+  };
+
+  // --- intervalový start ---
+  const buildPlan = st => {
+    const started = new Set([...st.runs.values()].filter(r => r.disc === iv.disc && r.round === iv.round).map(r => r.crew));
+    let list = [...st.crews.keys()].filter(n => !started.has(n) && !iv.skipped.includes(n) && !iv.done.includes(n)).sort((a, b) => a - b);
+    if (iv.override) list = [iv.override, ...list.filter(n => n !== iv.override)];
+    return list;
+  };
+  const ivTick = () => {
+    if (!iv) return;
+    const st = st0(); if (!st) return;
+    const plan = buildPlan(st);
+    if (!plan.length) { $('#ivcount').textContent = 'hotovo'; $('#ivnext').textContent = 'Všechny posádky odstartovaly.'; return; }
+    const t = now();
+    const left = (iv.next - t) / 1000;
+    const cur = plan[0];
+    if (left <= 0) {
+      iv.done.push(cur); iv.override = '';
+      doStart([cur], iv.next);
+      beep(1200, 0.6);
+      $('#ivcount').textContent = 'START';
+      const nxt = buildPlan(st)[0];
+      iv.next += (nxt && catOf(nxt) !== catOf(cur) ? Math.max(iv.cat, iv.int) : iv.int) * 1000;
+      iv.lastBeep = null;
+      return;
+    }
+    const sec = Math.ceil(left);
+    $('#ivcount').textContent = left > 60 ? fmtSec(sec, 0) : String(sec);
+    $('#ivcount').classList.toggle('hot', sec <= 5);
+    if (sec <= 5 && iv.lastBeep !== sec) { iv.lastBeep = sec; beep(880, 0.15); vibrate(30); }
+    $('#ivnext').innerHTML = `Startuje <b>č. ${esc(cur)}</b> ${esc(crewName(st, cur))} v ${fmtClock(iv.next, 0)}`;
+    let tt = iv.next, prev = cur;
+    $('#ivplan').innerHTML = plan.slice(0, 8).map((n, i) => {
+      if (i) { tt += (catOf(n) !== catOf(prev) ? Math.max(iv.cat, iv.int) : iv.int) * 1000; }
+      const newCat = i && catOf(n) !== catOf(prev); prev = n;
+      return `<div class="li"><span>${fmtClock(tt, 0)}</span><b>${esc(n)}</b><span>${esc(crewName(st, n))}</span>${newCat ? '<span class="tag">nová kategorie</span>' : ''}</div>`;
+    }).join('');
+    $('#ivskipped').innerHTML = iv.skipped.length ? 'Přeskočeno: ' + iv.skipped.map(n => `<span class="chip" data-back="${n}">${n} ↩</span>`).join('') : '';
+  };
+  $('#ivgo').onclick = () => {
+    const st = st0(); if (!st) return toast('Vyber závod.', true);
+    if (!st.crews.size) return toast('Závod nemá startovní listinu.', true);
+    if (!guardWrite(st)) return;
+    let next = now() + 10000;
+    const at = $('#ivat').value.trim();
+    if (at) {
+      const m = at.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+      if (!m) return toast('Čas zadej jako hh:mm:ss', true);
+      const d = new Date(now()); d.setHours(+m[1], +m[2], +(m[3] || 0), 0); next = d.getTime();
+    }
+    beep(440, 0.01); // odemkne zvuk na iOS
+    iv = { disc: ui.disc, round: +ui.round, int: +$('#ivs').value, cat: +$('#ivc').value, next, skipped: [], done: [], override: '', timer: setInterval(ivTick, 50) };
+    $('#ivrun').hidden = false; $('#ivgo').disabled = true;
+  };
+  $('#ivstop').onclick = () => { if (iv) clearInterval(iv.timer); iv = null; $('#ivrun').hidden = true; $('#ivgo').disabled = false; };
+  $('#ivskip').onclick = () => { const st = st0(); if (iv && st) { const p = buildPlan(st); if (p[0]) iv.skipped.push(p[0]); iv.override = ''; } };
+  $('#ivchg').onchange = e => { if (iv) { iv.override = e.target.value.trim(); e.target.value = ''; } };
+  $('#ivskipped').onclick = e => { const n = e.target.dataset.back; if (n && iv) iv.skipped = iv.skipped.filter(x => x !== n); };
+
+  return {
+    update(st) {
+      if (!st || !st.race) { $('#started').innerHTML = '<div class="muted">Vyber nebo založ závod.</div>'; $('#times').innerHTML = ''; return; }
+      const runs = [...st.runs.values()].filter(r => r.disc === ui.disc && r.round === +ui.round);
+      const started = st.starts.filter(s => s.ev.disc === ui.disc && s.ev.round === +ui.round).slice(-30).reverse();
+      $('#started').innerHTML = started.map(s => `<div class="li"><b>${esc(s.crew)}</b><span>${esc(crewName(st, s.crew))}</span><span class="mono">${fmtClock(s.ev.t)}</span><button class="x" data-del="${s.ev.id}">×</button></div>`).join('') || '<div class="muted">Zatím nikdo.</div>';
+      $('#times').innerHTML = runs.filter(r => r.done).sort((a, b) => (a.time ?? 1e9) - (b.time ?? 1e9)).map(r => `
+        <div class="li"><b>${esc(r.crew)}</b><span>${esc(crewName(st, r.crew))}</span>
+        <span class="mono">${r.dnf ? 'DNF' : fmtSec(r.time)}</span><span class="small ${r.spread > 1.5 ? 'bad' : 'muted'}">${r.n}× · ${r.spread.toFixed(2)} s</span></div>`).join('') || '<div class="muted">Zatím žádné.</div>';
+      if (iv) ivTick();
+    },
+    destroy() { if (iv) clearInterval(iv.timer); },
+  };
+};
+
+// ---------- cílař ----------
+VIEWS.cil = () => {
+  keepAwake();
+  const stopped = new Map(); // runKey -> čas zápisu (šedý řádek "dojela")
+  main.innerHTML = `
+    <button class="big stop" id="blind">STOP bez čísla</button>
+    <div class="muted small center">Zapíše čas hned, číslo posádky doplníš potom. Hodí se bez signálu.</div>
+    <div id="unassigned"></div>
+    <h3>Na trati – klepni na STOP</h3>
+    <div id="course" class="course"></div>
+    <div class="card row">
+      <input id="other" inputmode="numeric" placeholder="jiné č.">
+      <button class="btn stop" id="otherstop">STOP</button>
+    </div>
+    <h3>Moje stopy</h3><div class="list" id="mine"></div>
+    <h3>Výsledné časy</h3><div class="list" id="res"></div>
+    <div class="center" id="closebox"></div>`;
+
+  const record = (crew, run, t) => {
+    const st = needRace(); if (!st) return toast('Vyber závod.', true);
+    if (!guardWrite(st)) return;
+    const d = { race: cfg.race, t, crew: crew ? String(crew) : '' };
+    if (run) { d.disc = run.disc; d.round = run.round; stopped.set(run.key, Date.now()); }
+    addEvent('finish', d);
+    vibrate(80);
+    toast(crew ? `CÍL ${crew} · ${fmtClock(t)}` : `Čas ${fmtClock(t)} – doplň číslo`);
+  };
+  $('#blind').addEventListener('pointerdown', e => { e.preventDefault(); record('', null, now()); });
+  $('#otherstop').addEventListener('pointerdown', e => {
+    e.preventDefault(); const t = now();
+    const n = $('#other').value.trim(); if (!n) return toast('Zadej číslo.', true);
+    record(n, null, t); $('#other').value = '';
+  });
+  $('#course').addEventListener('pointerdown', e => {
+    const b = e.target.closest('[data-stop]'); if (!b) return;
+    e.preventDefault(); const t = now();
+    const st = needRace(); const run = st && st.runs.get(b.dataset.stop);
+    if (run) record(run.crew, run, t);
+  });
+  $('#course').addEventListener('click', e => {
+    const b = e.target.closest('[data-dnf]'); if (!b) return;
+    const st = needRace(); const run = st && st.runs.get(b.dataset.dnf);
+    if (run && guardWrite(st) && confirm(`Posádka ${run.crew} nedojela (DNF)?`)) addEvent('dnf', { race: cfg.race, disc: run.disc, round: run.round, crew: run.crew });
+  });
+  $('#unassigned').addEventListener('change', e => {
+    const inp = e.target.closest('[data-assign]'); if (!inp || !inp.value.trim()) return;
+    addEvent('assign', { race: cfg.race, ref: inp.dataset.assign, crew: inp.value.trim() });
+  });
+  $('#unassigned').addEventListener('click', e => {
+    const id = e.target.dataset.del; if (id && confirm('Smazat tento čas?')) addEvent('del', { race: cfg.race, ref: id });
+  });
+  $('#mine').onclick = e => { const id = e.target.dataset.del; if (id && confirm('Smazat tento zápis?')) addEvent('del', { race: cfg.race, ref: id }); };
+  $('#res').onclick = e => {
+    const k = e.target.dataset.fix; if (!k) return;
+    const st = needRace(); const r = st && st.runs.get(k); if (!r) return;
+    const v = prompt(`Opravit výsledný čas posádky ${r.crew} (s, např. 137,28 nebo 2:17,28):`, r.time != null ? fmtSec(r.time) : '');
+    if (v == null) return;
+    const m = v.trim().replace(',', '.').match(/^(?:(\d+):)?(\d+(?:\.\d+)?)$/);
+    if (!m) return toast('Neplatný čas.', true);
+    const sec = (+(m[1] || 0)) * 60 + +m[2];
+    addEvent('fix', { race: cfg.race, disc: r.disc, round: r.round, crew: r.crew, sec, old: r.time });
+  };
+  $('#closebox').onclick = e => {
+    const st = needRace(); if (!st) return;
+    if (e.target.id === 'close' && confirm('Uzavřít závod? Pak už nejde nic zapsat.')) addEvent('close', { race: cfg.race });
+    if (e.target.id === 'reopen' && confirm('Znovu otevřít závod?')) addEvent('reopen', { race: cfg.race });
+  };
+
+  return {
+    update(st) {
+      if (!st || !st.race) { $('#course').innerHTML = '<div class="muted">Vyber závod.</div>'; return; }
+      const t = Date.now();
+      for (const [k, at] of stopped) if (t - at > 30000) stopped.delete(k);
+      const runs = onCourse(st);
+      const keys = new Set(runs.map(r => r.key));
+      const gray = [...stopped.keys()].filter(k => !keys.has(k)).map(k => st.runs.get(k)).filter(Boolean);
+      const all = [...runs, ...gray].sort((a, b) => a.start - b.start);
+      $('#course').innerHTML = all.map(r => stopped.has(r.key) && !keys.has(r.key)
+        ? `<div class="crow done"><div class="ci">č. ${esc(r.crew)} – dojela</div></div>`
+        : `<div class="crow"><div class="ci"><div><b class="num">${esc(r.crew)}</b> ${esc(crewName(st, r.crew))}</div>
+             <div class="small"><span class="tag">${DISCS[r.disc]} · ${r.round}. kolo</span> <span class="mono" data-run="${r.start}"></span></div></div>
+             <button class="dnf" data-dnf="${r.key}">DNF</button><button class="stopb" data-stop="${r.key}">STOP</button></div>`).join('')
+        || '<div class="muted">Nikdo na trati. Bez signálu použij „STOP bez čísla“.</div>';
+      $('#unassigned').innerHTML = st.unassigned.length ? `<div class="card warnbox"><b>Časy bez čísla</b>${st.unassigned.map(f => `
+        <div class="li"><span class="mono">${fmtClock(f.t)}</span><span class="small">${esc(f.who)}</span>
+        <input data-assign="${f.ev.id}" inputmode="numeric" placeholder="č." size="4"><button class="x" data-del="${f.ev.id}">×</button></div>`).join('')}</div>` : '';
+      const mine = st.finishes.filter(f => f.dev === cfg.dev).slice(-25).reverse();
+      const myDnf = st.dnfs.filter(d => d.dev === cfg.dev).slice(-10).reverse();
+      $('#mine').innerHTML = [
+        ...mine.map(f => `<div class="li"><b>${esc(f.crew || '?')}</b><span class="mono">${fmtClock(f.t)}</span><span class="small muted">${f.run ? esc(f.run.split('|').slice(0, 2).map((x, i) => i ? x + '. kolo' : DISCS[x]).join(' · ')) : ''}</span><button class="x" data-del="${f.assignEv ? f.assignEv.id : f.ev.id}">×</button></div>`),
+        ...myDnf.map(d => `<div class="li"><b>${esc(d.crew)}</b><span>DNF</span><span class="small muted">${DISCS[d.disc]} · ${d.round}. kolo</span><button class="x" data-del="${d.id}">×</button></div>`),
+      ].join('') || '<div class="muted">Zatím nic.</div>';
+      const done = [...st.runs.values()].filter(r => r.done).sort((a, b) => b.start - a.start).slice(0, 40);
+      $('#res').innerHTML = done.map(r => `<div class="li"><b>${esc(r.crew)}</b><span class="small">${DISCS[r.disc]} ${r.round}.</span>
+        <span class="mono">${r.dnf ? 'DNF' : fmtSec(r.time)}${r.fix ? ' ✱' : ''}</span>
+        <span class="small ${r.spread > 1.5 ? 'bad' : 'muted'}">${r.n}× · ${r.spread.toFixed(2)} s</span>
+        ${r.dnf ? '' : `<button class="x" data-fix="${r.key}">✎</button>`}</div>`).join('') || '<div class="muted">Zatím žádné.</div>';
+      $('#closebox').innerHTML = st.closed ? '<p class="bad">Závod je uzavřený.</p><button class="btn" id="reopen">Znovu otevřít závod</button>' : '<button class="btn bad" id="close">Uzavřít závod</button>';
+    },
+  };
+};
+
+// ---------- brankový rozhodčí ----------
+VIEWS.branky = () => {
+  let sel = ui.gateSel || null; // {crew, round}
+  let tab = 'zapis';
+  main.innerHTML = `
+    <div class="seg" id="tabs"><button data-v="zapis" class="on">Zápis</button><button data-v="soupis">Soupis</button></div>
+    <div id="zapis">
+      <div class="chips big" id="oncourse"></div>
+      <div class="card row">
+        <input id="man" inputmode="numeric" placeholder="Posádka č.">
+        <div class="seg sm" id="mround"><button data-v="1" class="on">1.</button><button data-v="2">2.</button></div>
+        <button class="btn" id="manok">Na trati</button>
+      </div>
+      <div id="gates"></div>
+    </div>
+    <div id="soupis" hidden></div>`;
+  let mround = 1;
+  $('#tabs').onclick = e => { if (!e.target.dataset.v) return; tab = e.target.dataset.v; main.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.v === tab)); $('#zapis').hidden = tab !== 'zapis'; $('#soupis').hidden = tab !== 'soupis'; refresh(); };
+  $('#mround').onclick = e => { if (!e.target.dataset.v) return; mround = +e.target.dataset.v; main.querySelectorAll('#mround button').forEach(b => b.classList.toggle('on', +b.dataset.v === mround)); };
+  const pick = s => { sel = s; ui.gateSel = s; saveUi(); refresh(); };
+  $('#manok').onclick = () => { const n = $('#man').value.trim(); if (n) { pick({ crew: n, round: mround }); $('#man').value = ''; } };
+  $('#oncourse').onclick = e => { const c = e.target.closest('[data-crew]'); if (c) pick({ crew: c.dataset.crew, round: +c.dataset.round }); };
+  $('#gates').onclick = e => {
+    const st = needRace(); if (!st || !sel) return;
+    const b = e.target.closest('[data-g]');
+    if (b) { if (!guardWrite(st)) return; addEvent('pen', { race: cfg.race, round: sel.round, crew: sel.crew, gate: +b.dataset.g, v: +b.dataset.v }); vibrate(20); return; }
+    if (e.target.id === 'rest') {
+      if (!guardWrite(st)) return;
+      const p = penOf(st, sel.round, sel.crew);
+      p.gates.forEach((v, i) => { if (v == null) addEvent('pen', { race: cfg.race, round: sel.round, crew: sel.crew, gate: i + 1, v: 0 }); });
+    }
+  };
+  return {
+    update(st) {
+      if (!st || !st.race) { $('#gates').innerHTML = '<div class="muted">Vyber závod.</div>'; return; }
+      const runs = onCourse(st, 'slalom');
+      $('#oncourse').innerHTML = runs.length ? runs.map(r => `<span class="chip ${sel && sel.crew === r.crew && sel.round === r.round ? 'on' : ''}" data-crew="${esc(r.crew)}" data-round="${r.round}">${esc(r.crew)}<sup>${r.round}</sup></span>`).join('') : '<span class="muted">Na trati (slalom) nikdo není.</span>';
+      if (!sel) { $('#gates').innerHTML = '<div class="muted center">Vyber posádku nahoře.</div>'; }
+      else {
+        const p = penOf(st, sel.round, sel.crew);
+        $('#gates').innerHTML = `
+          <div class="card"><div class="sel">Posádka <b class="num">${esc(sel.crew)}</b> ${esc(crewName(st, sel.crew))} · <b>${sel.round}. kolo</b></div>
+          ${p.gates.map((v, i) => `<div class="gate"><span class="gn">${i + 1}</span>
+            ${[0, 5, 50].map(x => `<button data-g="${i + 1}" data-v="${x}" class="pv p${x} ${v === x ? 'on' : ''}">${x}</button>`).join('')}</div>`).join('')}
+          <div class="pensum"><div class="big-n">${p.sum} s</div><div class="small muted">${p.touches}× dotek (5) · zapsáno ${p.cnt}/${GATES}</div>
+          <button class="btn" id="rest" ${p.cnt === GATES ? 'disabled' : ''}>Zbytek = 0</button></div></div>`;
+      }
+      if (tab === 'soupis') {
+        const crews = new Set([...st.crews.keys(), ...[...st.pens.values()].map(p => String(p.crew))]);
+        const rows = [...crews].sort((a, b) => a - b).map(c => { const a = penOf(st, 1, c), b = penOf(st, 2, c); return { c, a, b }; }).filter(r => r.a.cnt || r.b.cnt || st.crews.has(r.c));
+        $('#soupis').innerHTML = `<table class="tbl"><tr><th>č.</th><th>posádka</th><th>1. kolo</th><th>2. kolo</th><th>celkem</th></tr>${rows.map(r => `<tr><td>${esc(r.c)}</td><td>${esc(crewName(st, r.c))}</td><td>${r.a.cnt ? r.a.sum + (r.a.cnt < GATES ? ` <small>(${r.a.cnt}/${GATES})</small>` : '') : '–'}</td><td>${r.b.cnt ? r.b.sum + (r.b.cnt < GATES ? ` <small>(${r.b.cnt}/${GATES})</small>` : '') : '–'}</td><td><b>${r.a.sum + r.b.sum}</b></td></tr>`).join('')}</table>`;
+      }
+    },
+  };
+};
+
+// ---------- mezičasy ----------
+VIEWS.mez = () => {
+  keepAwake();
+  main.innerHTML = `
+    <h3>Na trati (sjezd)</h3><div id="course" class="course"></div>
+    <div class="card row"><input id="other" inputmode="numeric" placeholder="jiné č."><button class="btn stop" id="otherbtn">MEZIČAS</button></div>
+    <h3>Zapsané mezičasy</h3><div class="list" id="splits"></div>
+    <h3>Pořadí na mezičase</h3><div class="list" id="order"></div>`;
+  const rec = (crew, round, t) => { const st = needRace(); if (!st || !guardWrite(st)) return; addEvent('split', { race: cfg.race, crew: String(crew), round, t }); vibrate(60); toast(`Mezičas ${crew}`); };
+  $('#course').addEventListener('pointerdown', e => { const b = e.target.closest('[data-split]'); if (!b) return; e.preventDefault(); rec(b.dataset.split, +b.dataset.round, now()); });
+  $('#otherbtn').addEventListener('pointerdown', e => { e.preventDefault(); const t = now(); const n = $('#other').value.trim(); if (n) { rec(n, undefined, t); $('#other').value = ''; } });
+  $('#splits').onclick = e => { const id = e.target.dataset.del; if (id && confirm('Smazat mezičas?')) addEvent('del', { race: cfg.race, ref: id }); };
+  return {
+    update(st) {
+      if (!st || !st.race) return;
+      const runs = onCourse(st, 'sjezd').filter(r => !r.split);
+      $('#course').innerHTML = runs.map(r => `<div class="crow"><div class="ci"><b class="num">${esc(r.crew)}</b> ${esc(crewName(st, r.crew))}<div class="small mono" data-run="${r.start}"></div></div><button class="stopb" data-split="${esc(r.crew)}" data-round="${r.round}">MEZIČAS</button></div>`).join('') || '<div class="muted">Nikdo na trati.</div>';
+      $('#splits').innerHTML = st.splits.slice(-30).reverse().map(s => `<div class="li"><b>${esc(s.crew)}</b><span class="mono">${fmtClock(s.t)}</span><button class="x" data-del="${s.id}">×</button></div>`).join('') || '<div class="muted">Zatím nic.</div>';
+      const rows = [...st.runs.values()].filter(r => r.disc === 'sjezd' && r.split).map(r => ({ crew: r.crew, s: (r.split.t - r.start) / 1000 })).sort((a, b) => a.s - b.s);
+      $('#order').innerHTML = rows.map((r, i) => `<div class="li"><span>${i + 1}.</span><b>${esc(r.crew)}</b><span>${esc(crewName(st, r.crew))}</span><span class="mono">${fmtSec(r.s)}</span></div>`).join('') || '<div class="muted">–</div>';
+    },
+  };
+};
+
+// ---------- výsledky ----------
+function resultTable(st, disc, compact) {
+  const groups = results(st, disc);
+  if (!groups.length) return '';
+  const two = disc !== 'sjezd' || groups.some(g => g.rows.some(r => r.r[2]));
+  return `<h3>${DISCS[disc]}</h3>` + groups.map(g => `
+    <div class="cat">${esc(g.cat)}</div>
+    <table class="tbl"><tr><th>#</th><th>č.</th><th>posádka</th>${compact ? '' : `<th>1. kolo</th>${two ? '<th>2. kolo</th>' : ''}`}<th>${disc === 'sprint' ? 'součet' : 'výsledek'}</th></tr>
+    ${g.rows.map(r => `<tr class="${r.dnf ? 'dnfrow' : ''}"><td>${r.place ?? ''}</td><td>${esc(r.crew)}</td><td>${esc(r.name)}</td>
+      ${compact ? '' : [1, ...(two ? [2] : [])].map(k => { const x = r.r[k]; if (!x) return '<td>–</td>'; if (x.dnf) return '<td>DNF</td>'; return `<td class="mono">${fmtSec(x.time)}${x.pen ? `<small> +${x.pen}</small>` : ''}${x.spread > 1.5 ? ' <span class="bad">!</span>' : ''}</td>`; }).join('')}
+      <td class="mono"><b>${r.dnf ? 'DNF' : fmtSec(r.total)}</b>${r.partial ? ' <small>(1 kolo)</small>' : ''}</td></tr>`).join('')}
+    </table>`).join('');
+}
+function resultRows(st) {
+  const out = {};
+  for (const disc of Object.keys(DISCS)) {
+    const rows = [['Kategorie', 'Pořadí', 'Číslo', 'Posádka', 'Členové', '1. kolo čas', '1. kolo trest', '2. kolo čas', '2. kolo trest', 'Výsledek', 'Mezičas']];
+    for (const g of results(st, disc)) for (const r of g.rows) {
+      const a = r.r[1] || {}, b = r.r[2] || {};
+      rows.push([g.cat, r.place ?? '', r.crew, r.name, r.members.join(', '), a.dnf ? 'DNF' : fmtSec(a.time), a.pen ?? '', b.dnf ? 'DNF' : (r.r[2] ? fmtSec(b.time) : ''), b.pen ?? '', r.dnf ? 'DNF' : fmtSec(r.total), a.split != null ? fmtSec(a.split) : '']);
+    }
+    if (rows.length > 1) out[DISCS[disc]] = rows;
+  }
+  const times = [['Disciplína', 'Kolo', 'Číslo', 'Start', 'Cíl (průměr)', 'Čas [s]', 'Cílařů', 'Rozptyl [s]', 'Cílaři', 'DNF', 'Oprava']];
+  for (const r of st.runs.values()) times.push([DISCS[r.disc], r.round, r.crew, fmtClock(r.start, 2), r.finish ? fmtClock(r.finish, 2) : '', r.time != null ? r.time.toFixed(2).replace('.', ',') : '', r.n, r.spread.toFixed(2).replace('.', ','), r.judges.map(j => `${j.who}: ${fmtClock(j.t, 2)}`).join(' | '), r.dnf ? 'DNF' : '', r.fix ? 'ano' : '']);
+  out['Časy'] = times;
+  return out;
+}
+function downloadCsv(name, rows) {
+  const csv = '﻿' + rows.map(r => r.map(v => { const s = String(v ?? ''); return /[;"\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(';')).join('\r\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+  a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+VIEWS.vysledky = () => {
+  main.innerHTML = `<div class="row wrap"><button class="btn" id="csv">Stáhnout CSV</button><button class="btn" id="gs">Výsledky do Google Tabulky</button></div><div id="gslink"></div><div id="res"></div>`;
+  $('#csv').onclick = () => {
+    const st = needRace(); if (!st) return;
+    for (const [name, rows] of Object.entries(resultRows(st))) downloadCsv(`${st.race.name} - ${name}.csv`.replace(/[\\/:*?"<>|]/g, '_'), rows);
+  };
+  $('#gs').onclick = async () => {
+    const st = needRace(); if (!st) return;
+    if (!cfg.api) return toast('Není nastavený server.', true);
+    $('#gs').disabled = true;
+    try {
+      const r = await apiPost({ a: 'export', pin: cfg.pin, race: cfg.race, name: st.race.name, tables: resultRows(st) });
+      $('#gslink').innerHTML = `<p><a href="${esc(r.url)}" target="_blank" rel="noopener">Otevřít tabulku</a></p>`;
+    } catch (e) { toast('Export selhal: ' + e.message, true); }
+    $('#gs').disabled = false;
+  };
+  return { update(st) { $('#res').innerHTML = st && st.race ? (Object.keys(DISCS).map(d => resultTable(st, d)).join('') || '<div class="muted">Zatím žádné výsledky.</div>') : '<div class="muted">Vyber závod.</div>'; } };
+};
+
+// ---------- monitor ----------
+VIEWS.tv = () => {
+  document.documentElement.requestFullscreen && main.addEventListener('dblclick', () => document.documentElement.requestFullscreen().catch(() => {}));
+  main.innerHTML = `<div class="tv"><div class="tvh"><span id="tvname"></span><span id="tvdisc"></span><span data-clock></span></div>
+    <div class="tvb"><div><h2>Na trati</h2><div id="tvcourse"></div></div><div><h2>Pořadí</h2><div id="tvres"></div></div></div></div>`;
+  return {
+    update(st) {
+      if (!st || !st.race) return;
+      $('#tvname').textContent = st.race.name;
+      const runs = onCourse(st);
+      $('#tvdisc').textContent = st.closed ? 'Závod ukončen' : [...new Set(runs.map(r => DISCS[r.disc].toUpperCase()))].join(' + ');
+      $('#tvcourse').innerHTML = runs.slice(0, 8).map(r => {
+        const c = st.crews.get(r.crew) || {};
+        const p = r.disc === 'slalom' ? penOf(st, r.round, r.crew) : null;
+        return `<div class="tvrow"><b class="num">${esc(r.crew)}</b><div><div>${esc(c.name || '')}</div><div class="small muted">${esc((c.members || []).join(', '))}</div>
+          ${p ? `<div class="gates">${p.gates.map(v => `<i class="g${v ?? 'x'}">${v ?? ''}</i>`).join('')}</div>` : ''}</div>
+          <div class="right"><div class="mono big-n" data-run="${r.start}"></div><span class="tag">${DISCS[r.disc]} · ${r.round}. kolo</span>${r.split ? `<div class="small">mezičas ${fmtSec((r.split.t - r.start) / 1000)}</div>` : ''}</div></div>`;
+      }).join('') + (runs.length > 8 ? `<div class="muted">… a dalších ${runs.length - 8} na trati</div>` : '');
+      $('#tvres').innerHTML = Object.keys(DISCS).map(d => {
+        const g = results(st, d); if (!g.length) return '';
+        const last = [...st.runs.values()].filter(r => r.disc === d && r.done).sort((a, b) => b.start - a.start)[0];
+        const curCat = last ? catOf(last.crew) : null;
+        return `<h3>${DISCS[d]}</h3>` + g.filter(x => x.rows.some(r => r.total != null || r.dnf)).map(x => `<div class="cat">${esc(x.cat)}</div>` + x.rows.filter(r => r.total != null || r.dnf).slice(0, x.cat === curCat ? 99 : 3).map(r => `<div class="tvres"><span>${r.place ?? ''}</span><b>${esc(r.crew)}</b><span>${esc(r.name)}</span><span class="mono">${r.dnf ? 'DNF' : fmtSec(r.total)}</span></div>`).join('')).join('');
+      }).join('');
+    },
+  };
+};
+
+// ---------- správce ----------
+VIEWS.admin = () => {
+  main.innerHTML = `
+    <div class="card" id="login" ${cfg.admin ? 'hidden' : ''}><p>Přihlas se kódem správce.</p>
+      <div class="row"><input id="acode" type="password" placeholder="kód správce"><button class="btn" id="alog">Přihlásit</button></div></div>
+    <div id="adm" ${cfg.admin ? '' : 'hidden'}>
+      <div class="right"><button class="btn sm" id="alogout">Odhlásit</button></div>
+      <div class="card"><h3>Závody</h3><div class="row"><input id="rname" placeholder="název nového závodu"><button class="btn go" id="radd">Založit</button></div><div class="list" id="rlist"></div></div>
+      <div class="card"><h3>Startovní listina</h3><p class="small muted">Jedna posádka na řádek: číslo; název; člen 1; … člen 5 (středník nebo tabulátor). Platí pro závod vybraný nahoře.</p>
+        <textarea id="sl" rows="10" placeholder="1;Kotva Plzeň A;Jan Novák;Petr Svoboda"></textarea><button class="btn" id="slsave">Uložit startovku</button></div>
+      <div class="card"><h3>PIN pro rozhodčí</h3><div class="row"><input id="newpin" placeholder="nový PIN (prázdný = bez PINu)"><button class="btn" id="pinsave">Nastavit</button></div></div>
+      <div class="card"><h3>Odkazy</h3><div class="list small" id="links"></div></div>
+    </div>`;
+  $('#alog').onclick = async () => {
+    const code = $('#acode').value.trim(); if (!code) return;
+    if (cfg.api) { try { await apiPost({ a: 'checkAdmin', admin: code }); } catch (e) { return toast(e.message, true); } }
+    cfg.admin = code; saveCfg(); route();
+  };
+  $('#alogout').onclick = () => { cfg.admin = ''; saveCfg(); route(); };
+  $('#radd').onclick = () => {
+    const n = $('#rname').value.trim(); if (!n) return;
+    const ev = addEvent('race', { name: n }); // id závodu = id této události
+    cfg.race = ev.id; saveCfg(); $('#rname').value = ''; toast('Závod založen');
+  };
+  $('#rlist').onclick = e => {
+    const id = e.target.dataset.rdel;
+    if (id && confirm('Smazat závod? Zmizí ze všech aplikací.')) addEvent('race.del', { race: id, ref: id });
+  };
+  $('#slsave').onclick = () => {
+    const st = needRace(); if (!st) return toast('Vyber závod nahoře.', true);
+    const crews = parseStartlist($('#sl').value);
+    if (!crews.length) return toast('Startovka je prázdná.', true);
+    addEvent('startlist', { race: cfg.race, crews }); toast(`Uloženo ${crews.length} posádek`);
+  };
+  $('#pinsave').onclick = async () => {
+    if (!cfg.api) return toast('Bez serveru se PIN nehlídá.', true);
+    try { await apiPost({ a: 'setPin', admin: cfg.admin, pin: $('#newpin').value.trim() }); cfg.pin = $('#newpin').value.trim(); saveCfg(); toast('PIN nastaven'); }
+    catch (e) { toast(e.message, true); }
+  };
+  let lastRace = null;
+  return {
+    update(st) {
+      $('#rlist').innerHTML = races().map(r => `<div class="li"><span>${esc(r.name)}</span><span class="small muted">${new Date(r.at).toLocaleDateString('cs-CZ')}</span><button class="x" data-rdel="${r.id}">Smazat</button></div>`).join('') || '<div class="muted">Žádné závody.</div>';
+      if (st && st.race && lastRace !== st.race.id) {
+        lastRace = st.race.id;
+        $('#sl').value = [...st.crews.values()].map(c => [c.n, c.name, ...(c.members || [])].join(';')).join('\n');
+      }
+      const base = location.href.split('#')[0];
+      $('#links').innerHTML = Object.entries(ROLES).filter(([k]) => k !== 'admin').map(([k, v]) => `<div class="li"><span>${v.title}</span><a href="${base}#/${k}">${esc(base)}#/${k}</a></div>`).join('');
+    },
+  };
+};
+
+// ---------- nastavení ----------
+VIEWS.nastaveni = () => {
+  main.innerHTML = `
+    <div class="card"><h3>Kdo jsem</h3><div class="row"><input id="who" value="${esc(cfg.who)}" placeholder="jméno a příjmení"><button class="btn" id="whosave">Uložit</button></div></div>
+    <div class="card"><h3>Server</h3><p class="small muted">Adresa webové aplikace Google Apps Script (končí na /exec). Bez ní aplikace funguje jen v tomto telefonu.</p>
+      <input id="api" value="${esc(cfg.api)}" placeholder="https://script.google.com/macros/s/…/exec">
+      <input id="pin" value="${esc(cfg.pin)}" placeholder="PIN od organizátora" inputmode="numeric">
+      <button class="btn" id="apisave">Uložit a připojit</button>
+      <p class="small" id="tinfo"></p></div>
+    <div class="card"><h3>Záloha a přenos bez internetu</h3>
+      <p class="small muted">Stáhni všechny zápisy do souboru a pošli ho (WhatsApp, e-mail, Bluetooth) do jiného telefonu. Tam ho načti – zápisy se sloučí, nic se nezdvojí.</p>
+      <div class="row wrap"><button class="btn" id="exp">Stáhnout zápisy</button><label class="btn">Načíst soubor<input type="file" id="imp" accept=".json,application/json" hidden></label></div></div>
+    <div class="card"><h3>Vymazat tento telefon</h3><p class="small muted">Smaže zápisy uložené v telefonu. Co už je na serveru, zůstane.</p><button class="btn bad" id="wipe">Vymazat</button></div>
+    <p class="small muted center">Zařízení ${esc(cfg.dev)} · verze ${window.APP_VERSION || ''}</p>`;
+  $('#whosave').onclick = () => { cfg.who = $('#who').value.trim(); saveCfg(); toast('Uloženo'); renderChrome(); };
+  $('#apisave').onclick = async () => {
+    cfg.api = $('#api').value.trim(); cfg.pin = $('#pin').value.trim(); status.error = ''; saveCfg();
+    if (!cfg.api) return refresh();
+    try { await timeSync(); await sync(); toast(status.error ? 'Chyba: ' + status.error : 'Připojeno', !!status.error); } catch (e) { toast('Nelze se připojit: ' + e.message, true); }
+  };
+  $('#exp').onclick = () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify({ app: 'svocr-mereni-casu', events: exportEvents() })], { type: 'application/json' }));
+    a.download = `zapisy-${(cfg.who || 'telefon').replace(/\s+/g, '_')}-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.json`;
+    a.click();
+  };
+  $('#imp').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    try { const j = JSON.parse(await f.text()); const n = importEvents(j.events || j); toast(`Načteno ${n} nových zápisů`); } catch { toast('Soubor nejde přečíst.', true); }
+    e.target.value = '';
+  };
+  $('#wipe').onclick = () => { if (pendingCount() && !confirm(`${pendingCount()} zápisů ještě není na serveru! Opravdu smazat?`)) return; if (confirm('Vymazat zápisy v tomto telefonu?')) { resetLocal(); toast('Vymazáno'); } };
+  return { update() { $('#tinfo').textContent = cfg.offsetAt ? `Čas srovnán se serverem ${new Date(cfg.offsetAt).toLocaleTimeString('cs-CZ')} (posun ${cfg.offset} ms, přesnost ±${cfg.offsetErr} ms).` : 'Čas zatím nebyl srovnán se serverem – použije se čas telefonu.'; } };
+};
+
+// ---------- start ----------
+if (!cfg.who) setTimeout(() => { if (!location.hash.includes('tv')) askName(); }, 400);
+route();
+sync();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
