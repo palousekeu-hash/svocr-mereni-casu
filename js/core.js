@@ -108,7 +108,11 @@ async function apiGet(params) {
 export async function checkPin(role, pin) {
   if (!cfg.api) return true;
   try { await apiPost({ a: 'checkPin', role, pin }); return true; }
-  catch (e) { if (e instanceof TypeError) return null; return false; }
+  catch (e) {
+    if (e instanceof TypeError) return null;           // bez spojení
+    if (/Neznámá akce/.test(e.message)) return true;   // starší server bez oddělených PINů
+    return false;
+  }
 }
 export async function apiPost(body) {
   // text/plain = "simple request", Apps Script tak nepotřebuje CORS preflight
