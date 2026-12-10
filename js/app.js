@@ -584,29 +584,139 @@ VIEWS.vysledky = () => {
 
 // ---------- monitor ----------
 VIEWS.tv = () => {
-  document.documentElement.requestFullscreen && main.addEventListener('dblclick', () => document.documentElement.requestFullscreen().catch(() => {}));
-  main.innerHTML = `<div class="tv"><div class="tvh"><span id="tvname"></span><span id="tvdisc"></span><span data-clock></span></div>
-    <div class="tvb"><div><h2>Na trati</h2><div id="tvcourse"></div></div><div><h2>Pořadí</h2><div id="tvres"></div></div></div></div>`;
+  // Monitor pro diváky – velká obrazovka 16:9. Volitelně #/tv?race=ID
+  const q = new URLSearchParams(location.hash.split('?')[1] || '');
+  if (q.get('race')) { cfg.race = q.get('race'); saveCfg(); }
+  main.innerHTML = `
+    <div class="tv2">
+      <header class="tvhead">
+        <div class="brand"><span class="logo">SVoČR</span><span class="sub">měření času</span></div>
+        <div class="tvtitle"><div id="tvname" class="name"></div><div id="tvdisc" class="disc"></div></div>
+        <div class="tvclock"><span class="live" id="tvlive">● LIVE</span><span data-clock class="clock"></span></div>
+      </header>
+      <section class="pane course">
+        <h2><span>Na trati</span><em id="tvcount"></em></h2>
+        <div id="tvcourse" class="cards"></div>
+      </section>
+      <section class="pane finish">
+        <h2><span>V cíli</span><em>poslední dojezdy</em></h2>
+        <div id="tvfin" class="finlist"></div>
+      </section>
+      <section class="pane podium">
+        <h2><span>Nejlepší tři</span><em id="tvprevcat"></em></h2>
+        <div id="tvtop" class="toplist"></div>
+      </section>
+      <footer class="tvfoot"><span id="tvstat"></span><span>${esc(location.host)}${esc(location.pathname)}</span></footer>
+    </div>`;
+  main.querySelector('.tv2').addEventListener('dblclick', () => document.documentElement.requestFullscreen && document.documentElement.requestFullscreen().catch(() => {}));
+
+  const sig = {};
+  const put = (id, html) => { if (sig[id] !== html) { sig[id] = html; $('#' + id).innerHTML = html; return true; } };
+  // zobrazí jen tolik řádků, kolik se vejde na obrazovku; zbytek shrne poznámkou
+  const fit = (id, moreText) => {
+    const box = $('#' + id); if (!box) return;
+    const items = [...box.children].filter(el => !el.classList.contains('more'));
+    items.forEach(el => el.hidden = false);
+    box.querySelector('.more')?.remove();
+    const limit = box.getBoundingClientRect().bottom;
+    let hidden = 0;
+    for (const el of items) if (el.getBoundingClientRect().bottom > limit + 1) { el.hidden = true; hidden++; }
+    if (hidden && moreText) {
+      const m = document.createElement('div'); m.className = 'more'; m.textContent = moreText(hidden); box.appendChild(m);
+      const vis = items.filter(el => !el.hidden);
+      if (m.getBoundingClientRect().bottom > limit + 1 && vis.length > 1) { vis[vis.length - 1].hidden = true; m.textContent = moreText(hidden + 1); }
+    }
+  };
+  const refit = () => { fit('tvcourse', n => `… a dalších ${n} na trati`); fit('tvfin'); };
+  window.addEventListener('resize', refit);
+  document.fonts && document.fonts.ready.then(refit);
+  const fitTimer = setInterval(refit, 2000); // písmo / velikost okna se může změnit kdykoli
+  const catShort = c => String(c || '').replace(/^P5\s*-\s*/, '');
+  const medal = p => p === 1 ? 'gold' : p === 2 ? 'silver' : p === 3 ? 'bronze' : '';
+
+  // posádka -> řádek výsledků v její disciplíně (pořadí v kategorii, celkový čas, ztráta)
+  const standing = (st, disc) => {
+    const map = new Map();
+    for (const g of results(st, disc)) {
+      const lead = g.rows.find(r => r.place === 1);
+      for (const r of g.rows) map.set(r.crew, { ...r, cat: g.cat, behind: lead && r.total != null && !r.partial ? r.total - lead.total : null });
+    }
+    return map;
+  };
+
   return {
     update(st) {
-      if (!st || !st.race) return;
-      $('#tvname').textContent = st.race.name;
+      if (!st || !st.race) { put('tvname', 'Žádný závod'); return; }
+      put('tvname', esc(st.race.name));
       const runs = onCourse(st);
-      $('#tvdisc').textContent = st.closed ? 'Závod ukončen' : [...new Set(runs.map(r => DISCS[r.disc].toUpperCase()))].join(' + ');
-      $('#tvcourse').innerHTML = runs.slice(0, 8).map(r => {
+      const discs = [...new Set(runs.map(r => DISCS[r.disc]))];
+      const done = [...st.runs.values()].filter(r => r.done).map(r => ({ r, at: r.finish || (r.dnf && r.dnf.t) || (r.dnf && r.dnf.at) || r.start })).sort((a, b) => b.at - a.at);
+      const lastDisc = done[0] ? DISCS[done[0].r.disc] : '';
+      put('tvdisc', st.closed ? '<span class="chip end">Závod ukončen</span>' : (discs.length ? discs : (lastDisc ? [lastDisc] : [])).map(d => `<span class="chip">${esc(d)}</span>`).join(''));
+      $('#tvlive').classList.toggle('off', !!status.error);
+
+      // --- na trati ---
+      put('tvcount', runs.length ? `${runs.length}` : '');
+      put('tvcourse', runs.length ? runs.slice(0, 8).map(r => {
         const c = st.crews.get(r.crew) || {};
         const p = r.disc === 'slalom' ? penOf(st, r.round, r.crew) : null;
-        return `<div class="tvrow"><b class="num">${esc(r.crew)}</b><div><div>${esc(c.name || '')}</div><div class="small muted">${esc((c.members || []).join(', '))}</div>
-          ${p ? `<div class="gates">${p.gates.map(v => `<i class="g${v ?? 'x'}">${v ?? ''}</i>`).join('')}</div>` : ''}</div>
-          <div class="right"><div class="mono big-n" data-run="${r.start}"></div><span class="tag">${DISCS[r.disc]} · ${r.round}. kolo</span>${r.split ? `<div class="small">mezičas ${fmtSec((r.split.t - r.start) / 1000)}</div>` : ''}</div></div>`;
-      }).join('') + (runs.length > 8 ? `<div class="muted">… a dalších ${runs.length - 8} na trati</div>` : '');
-      $('#tvres').innerHTML = Object.keys(DISCS).map(d => {
-        const g = results(st, d); if (!g.length) return '';
-        const last = [...st.runs.values()].filter(r => r.disc === d && r.done).sort((a, b) => b.start - a.start)[0];
-        const curCat = last ? catOf(last.crew, st) : null;
-        return `<h3>${DISCS[d]}</h3>` + g.filter(x => x.rows.some(r => r.total != null || r.dnf)).map(x => `<div class="cat">${esc(x.cat)}</div>` + x.rows.filter(r => r.total != null || r.dnf).slice(0, x.cat === curCat ? 99 : 3).map(r => `<div class="tvres"><span>${r.place ?? ''}</span><b>${esc(r.crew)}</b><span>${esc(r.name)}</span><span class="mono">${r.dnf ? 'DNF' : fmtSec(r.total)}</span></div>`).join('')).join('');
-      }).join('');
+        return `<article class="tvcard">
+          <div class="bib">${esc(r.crew)}</div>
+          <div class="who">
+            <div class="cname">${esc(c.name || 'Posádka ' + r.crew)}</div>
+            <div class="members">${esc((c.members || []).join(' · '))}</div>
+            <div class="tags"><span class="tag cat">${esc(catShort(catOf(r.crew, st)))}</span><span class="tag">${DISCS[r.disc]} · ${r.round}. kolo</span>${r.split ? `<span class="tag split">mezičas ${fmtSec((r.split.t - r.start) / 1000)}</span>` : ''}</div>
+            ${p ? `<div class="gates">${p.gates.map((v, i) => `<i class="g${v ?? 'x'}"><b>${i + 1}</b>${v ?? ''}</i>`).join('')}<span class="pensum">${p.sum ? '+' + p.sum : ''}</span></div>` : ''}
+          </div>
+          <div class="run mono" data-run="${r.start}"></div>
+        </article>`;
+      }).join('')
+        : `<div class="empty">${st.closed ? 'Závod je ukončen. Děkujeme!' : 'Na trati právě nikdo není'}</div>`);
+
+      // --- poslední dojezdy ---
+      const stand = {};
+      const standOf = d => (stand[d] ||= standing(st, d));
+      const recent = done.slice(0, 6);
+      const fresh = recent[0] && now() - recent[0].at < 20000 ? recent[0].r.key : null;
+      put('tvfin', recent.length ? recent.map(({ r }) => {
+        const c = st.crews.get(r.crew) || {};
+        const s = standOf(r.disc).get(r.crew) || {};
+        const pen = r.disc === 'slalom' ? penOf(st, r.round, r.crew).sum : 0;
+        const runT = r.dnf ? null : (r.time ?? 0) + pen;
+        return `<div class="fin ${r.key === fresh ? 'fresh' : ''} ${r.dnf ? 'dnf' : ''}">
+          <div class="rank ${medal(s.place)}">${r.dnf ? '–' : (s.place ? s.place + '.' : '')}</div>
+          <div class="bib sm">${esc(r.crew)}</div>
+          <div class="who"><div class="cname">${esc(c.name || 'Posádka ' + r.crew)}</div>
+            <div class="sub"><span class="tag cat">${esc(catShort(s.cat || catOf(r.crew, st)))}</span>${DISCS[r.disc]} · ${r.round}. kolo${pen ? ` · trest <b>${pen} s</b>` : ''}</div></div>
+          <div class="time"><div class="t mono">${r.dnf ? 'DNF' : fmtSec(runT)}</div>
+            <div class="d mono">${r.dnf ? 'nedokončila' : (s.place === 1 ? 'vede' : (s.behind != null ? '+' + fmtSec(s.behind) : ''))}</div></div>
+        </div>`;
+      }).join('') : '<div class="empty">Zatím nikdo nedojel</div>');
+
+      // --- nejlepší tři z předchozí kategorie ---
+      let curCat = recent[0] ? catOf(recent[0].r.crew, st) : null;
+      const curDisc = recent[0] ? recent[0].r.disc : null;
+      let prevCat = null;
+      for (const { r } of done) { if (r.disc !== curDisc) continue; const c = catOf(r.crew, st); if (c !== curCat) { prevCat = c; break; } }
+      const showCat = prevCat || curCat;
+      let topHtml = '<div class="empty">Výsledky se zobrazí po prvních dojezdech</div>';
+      if (showCat && curDisc) {
+        const g = results(st, curDisc).find(x => x.cat === showCat);
+        const top = g ? g.rows.filter(r => r.place && r.place <= 3) : [];
+        put('tvprevcat', `${esc(catShort(showCat))} · ${DISCS[curDisc]}${prevCat ? '' : ' · průběžně'}`);
+        if (top.length) topHtml = top.map(r => `<div class="top ${medal(r.place)}">
+          <div class="medal">${r.place}</div><div class="bib sm">${esc(r.crew)}</div>
+          <div class="who"><div class="cname">${esc(r.name || 'Posádka ' + r.crew)}</div><div class="members">${esc(r.members.join(' · '))}</div></div>
+          <div class="t mono">${fmtSec(r.total)}</div></div>`).join('');
+      } else put('tvprevcat', '');
+      put('tvtop', topHtml);
+
+      const total = st.crews.size;
+      const fin = new Set(done.map(d => d.r.crew)).size;
+      refit();
+      put('tvstat', `${total ? `Dojelo ${fin} z ${total} posádek` : ''}${status.lastSync ? ` · aktualizováno ${fmtClock(status.lastSync, 0)}` : ''}`);
     },
+    destroy() { window.removeEventListener('resize', refit); clearInterval(fitTimer); },
   };
 };
 

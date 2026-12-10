@@ -56,15 +56,6 @@ footer{position:fixed;left:0;right:0;bottom:0;padding:6px 12px calc(6px + env(sa
 .whochip{border:0;background:var(--bg);color:var(--ink);border-radius:99px;padding:8px 14px;font:inherit;font-size:14px}
 .toast{position:fixed;left:50%;bottom:80px;transform:translateX(-50%);background:#222;color:#fff;padding:12px 18px;border-radius:12px;font-weight:700;z-index:20;max-width:90vw;box-shadow:0 6px 20px rgba(0,0,0,.3)}.toast.bad{background:var(--bad)}
 a{color:var(--pri)}
-/* monitor */
-body[data-view=tv] main{max-width:none}body[data-view=tv] footer{display:none}
-.tvh{display:flex;justify-content:space-between;font-size:28px;font-weight:800;margin-bottom:12px;gap:12px}
-.tvb{display:grid;grid-template-columns:1fr 1fr;gap:20px}
-.tvrow{display:flex;gap:14px;align-items:center;padding:10px;border-bottom:1px solid var(--line);font-size:20px}.tvrow>div:nth-child(2){flex:1}
-.tvres{display:grid;grid-template-columns:36px 50px 1fr auto;gap:8px;font-size:20px;padding:3px 0}
-.gates{display:flex;gap:3px;margin-top:4px}.gates i{font-style:normal;width:26px;height:22px;border-radius:4px;font-size:12px;display:flex;align-items:center;justify-content:center;background:var(--line);color:#fff}
-.gates .g0{background:var(--ok)}.gates .g5{background:var(--g5)}.gates .g50{background:var(--g50)}
-@media (max-width:700px){.tvb{grid-template-columns:1fr}}
 /* brankový rozhodčí – zafixovaný pruh s posádkou */
 .fixbar{position:sticky;top:var(--hh,52px);z-index:4;background:var(--bg);margin:0 -12px;padding:6px 12px 8px;border-bottom:1px solid var(--line);box-shadow:0 4px 10px rgba(0,0,0,.06)}
 .chips.scroll{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;margin-bottom:6px}.chips.scroll .chip{flex:0 0 auto;font-size:20px;padding:6px 14px}
