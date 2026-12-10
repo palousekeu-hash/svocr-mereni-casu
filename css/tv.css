@@ -182,3 +182,6 @@ body[data-view=tv] main,body[data-view=startmon] main{padding:0;max-width:none;m
 .smmain[data-state=paused]{border-color:var(--amber);background:repeating-linear-gradient(135deg,rgba(255,176,32,.10) 0 calc(var(--u)*2),rgba(255,176,32,.03) calc(var(--u)*2) calc(var(--u)*4))}
 .smmain[data-state=paused] #smnum{color:var(--amber);font-size:calc(var(--u)*8)}
 .smmain[data-state=paused] .fg{stroke:transparent}
+
+.namewrap{position:relative}
+.racepick{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;font-size:16px}

@@ -2,7 +2,7 @@ import {
   cfg, saveCfg, status, onChange, addEvent, sync, timeSync, races, derive, onCourse, results, penOf,
   DISCS, GATES, catOf, fmtSec, fmtClock, now, parseStartlist, pendingCount, exportEvents, importEvents, readTextFile, ivSchedule,
   resetLocal, apiPost, checkPin, pins,
-} from './core.js?v=0.5.0';
+} from './core.js?v=0.5.1';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -174,6 +174,13 @@ $('#back').addEventListener('click', () => { location.hash = '#/'; });
 
 function refresh() {
   renderChrome();
+  // monitory nemají horní lištu – závod se vybírá klepnutím na jeho název
+  const rp = document.querySelector('.racepick');
+  if (rp) {
+    const opts = races().map(r => `<option value="${r.id}" ${r.id === cfg.race ? 'selected' : ''}>${esc(r.name)}</option>`).join('');
+    if (rp.dataset.sig !== opts) { rp.innerHTML = opts; rp.dataset.sig = opts; }
+    rp.onchange = () => { cfg.race = rp.value; saveCfg(); history.replaceState(null, '', location.pathname + '#/' + document.body.dataset.view); route(); };
+  }
   if (view && view.update) view.update(cfg.race ? derive(cfg.race) : null);
 }
 let rq = false;
@@ -687,7 +694,7 @@ VIEWS.tv = () => {
     <div class="tv2">
       <header class="tvhead">
         <div class="brand"><span class="logodisc"><img src="icons/svocr-logo.svg" alt="SVoČR" width="64" height="64"></span><span class="btxt"><span class="org">Svaz vodáků ČR</span><span class="sub">měření času</span></span></div>
-        <div class="tvtitle"><div id="tvname" class="name"></div><div id="tvdisc" class="disc"></div></div>
+        <div class="tvtitle"><div class="namewrap"><div id="tvname" class="name"></div><select class="racepick" title="Vybrat závod"></select></div><div id="tvdisc" class="disc"></div></div>
         <div class="tvclock"><span class="live" id="tvlive">● LIVE</span><span data-clock class="clock"></span></div>
       </header>
       <section class="pane course">
@@ -827,7 +834,7 @@ VIEWS.startmon = () => {
     <div class="tv2 smon">
       <header class="tvhead">
         <div class="brand"><span class="logodisc"><img src="icons/svocr-logo.svg" alt="SVoČR" width="64" height="64"></span><span class="btxt"><span class="org">Svaz vodáků ČR</span><span class="sub">start</span></span></div>
-        <div class="tvtitle"><div id="smname" class="name"></div><div id="smdisc" class="disc"></div></div>
+        <div class="tvtitle"><div class="namewrap"><div id="smname" class="name"></div><select class="racepick" title="Vybrat závod"></select></div><div id="smdisc" class="disc"></div></div>
         <div class="tvclock"><button class="snd" id="smsnd" title="zvuk">🔇 zvuk vypnutý</button><span data-clock class="clock"></span></div>
       </header>
       <section class="pane smmain" id="smmain">
