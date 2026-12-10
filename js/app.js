@@ -1,6 +1,6 @@
 import {
   cfg, saveCfg, status, onChange, addEvent, sync, timeSync, races, derive, onCourse, results, penOf,
-  DISCS, GATES, catOf, fmtSec, fmtClock, now, parseStartlist, pendingCount, exportEvents, importEvents, readTextFile,
+  DISCS, GATES, catOf, fmtSec, fmtClock, now, parseStartlist, pendingCount, exportEvents, importEvents, readTextFile, ivSchedule,
   resetLocal, apiPost, checkPin, pins,
 } from './core.js';
 
@@ -14,7 +14,8 @@ const ROLES = {
   branky: { title: 'Brankový rozhodčí', icon: '⛳' },
   mez: { title: 'Mezičasy', icon: '◐' },
   vysledky: { title: 'Výsledky', icon: '☰' },
-  tv: { title: 'Monitor', icon: '▣' },
+  tv: { title: 'Monitor výsledků', icon: '▣' },
+  startmon: { title: 'Monitor startu', icon: '⏱' },
   admin: { title: 'Správce', icon: '⚙' },
   nastaveni: { title: 'Nastavení', icon: '✎' },
 };
@@ -44,6 +45,32 @@ function beep(freq = 880, dur = 0.15) {
     o.start(); o.stop(actx.currentTime + dur);
   } catch {}
 }
+// Odpočet 5-4-3-2-1 a dlouhý tón přesně naplánovaný ve zvukovém čipu (nezávisí na zpoždění časovačů)
+function tone(freq, dur, at) {
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = 'square'; o.frequency.value = freq; o.connect(g); g.connect(actx.destination);
+  g.gain.setValueAtTime(0.0001, at); g.gain.exponentialRampToValueAtTime(0.35, at + 0.01);
+  g.gain.setValueAtTime(0.35, at + dur - 0.03); g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
+  o.start(at); o.stop(at + dur + 0.02);
+}
+const countdownDone = new Set();
+function scheduleCountdown(slotT, key) {
+  if (countdownDone.has(key)) return;
+  const lead = (slotT - now()) / 1000;
+  if (lead > 6.5 || lead < 0) return;
+  try {
+    actx ||= new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    const base = actx.currentTime + lead;
+    for (let k = 5; k >= 1; k--) if (base - k > actx.currentTime) tone(880, 0.16, base - k);
+    tone(1320, 0.8, base);
+    countdownDone.add(key);
+  } catch {}
+}
+function unlockAudio() {
+  try { actx ||= new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); tone(440, 0.03, actx.currentTime); } catch {}
+}
+
 let wakeLock = null;
 async function keepAwake() {
   try { if ('wakeLock' in navigator && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => wakeLock = null); } } catch {}
@@ -159,7 +186,7 @@ const VIEWS = {};
 VIEWS[''] = () => {
   main.innerHTML = `
     <div class="roles">
-      ${['start', 'cil', 'branky', 'mez', 'vysledky', 'tv', 'admin', 'nastaveni'].map(k => `
+      ${['start', 'cil', 'branky', 'mez', 'vysledky', 'tv', 'startmon', 'admin', 'nastaveni'].map(k => `
         <a class="role" href="#/${k}"><span class="ri">${ROLES[k].icon}</span><span>${ROLES[k].title}</span></a>`).join('')}
     </div>
     <div id="homeinfo" class="muted small center"></div>`;
@@ -228,10 +255,10 @@ VIEWS.start = () => {
   $('#add').onclick = () => { const n = bib.value.trim(); if (n && !queue.includes(n)) queue.push(n); bib.value = ''; bib.focus(); renderQueue(); };
   bib.onkeydown = e => { if (e.key === 'Enter') $('#add').click(); };
 
-  const doStart = (crews, t) => {
+  const doStart = (crews, t, disc = ui.disc, round = +ui.round) => {
     const st = st0(); if (!st) return toast('Vyber závod.', true);
     if (!guardWrite(st)) return;
-    addEvent('start', { race: cfg.race, disc: ui.disc, round: +ui.round, crews, t });
+    addEvent('start', { race: cfg.race, disc, round, crews, t });
     vibrate(80);
     toast(`START ${crews.join(', ')} · ${fmtClock(t)}`);
   };
@@ -249,62 +276,77 @@ VIEWS.start = () => {
   };
 
   // --- intervalový start ---
-  const buildPlan = st => {
-    const started = new Set([...st.runs.values()].filter(r => r.disc === iv.disc && r.round === iv.round).map(r => r.crew));
-    let list = [...st.crews.keys()].filter(n => !started.has(n) && !iv.skipped.includes(n) && !iv.done.includes(n)).sort((a, b) => a - b);
-    if (iv.override) list = [iv.override, ...list.filter(n => n !== iv.override)];
-    return list;
+  // Plán (t0, interval, pořadí) se ukládá jako zápis 'ivplan', takže ho vidí monitor startu
+  // a startér ho po obnovení stránky převezme zpět.
+  let ivTimer = null;
+  const publish = changes => {
+    iv = { ...iv, ...changes };
+    addEvent('ivplan', { race: cfg.race, disc: iv.disc, round: iv.round, int: iv.int, cat: iv.cat, t0: iv.t0, order: iv.order, skipped: iv.skipped, stopped: !!iv.stopped });
   };
+  const curIdx = (slots, t) => slots.findIndex(x => x.crew && !x.started && x.t > t - 1500);
   const ivTick = () => {
     if (!iv) return;
     const st = st0(); if (!st) return;
-    const plan = buildPlan(st);
-    if (!plan.length) { $('#ivcount').textContent = 'hotovo'; $('#ivnext').textContent = 'Všechny posádky odstartovaly.'; return; }
     const t = now();
-    const left = (iv.next - t) / 1000;
-    const cur = plan[0];
-    if (left <= 0) {
-      iv.done.push(cur); iv.override = '';
-      doStart([cur], iv.next);
-      beep(1200, 0.6);
-      $('#ivcount').textContent = 'START';
-      const nxt = buildPlan(st)[0];
-      iv.next += (nxt && catOf(nxt, st) !== catOf(cur, st) ? Math.max(iv.cat, iv.int) : iv.int) * 1000;
-      iv.lastBeep = null;
-      return;
-    }
+    const slots = ivSchedule(iv, st);
+    // odstartovat posádky, jejichž čas nastal (nejvýš 30 s zpětně – po uspání telefonu nestartovat staré sloty)
+    for (const x of slots) if (x.crew && !x.started && x.t <= t && t - x.t < 30000) { doStart([x.crew], x.t, iv.disc, iv.round); x.started = true; x.startedAt = x.t; }
+    const k = curIdx(slots, t);
+    const lastStart = slots.filter(x => x.started).pop();
+    const justStarted = lastStart && t - lastStart.startedAt < 1500;
+    if (k < 0) { $('#ivcount').textContent = justStarted ? 'START' : 'hotovo'; $('#ivcount').classList.remove('hot'); $('#ivnext').textContent = 'Všechny posádky z plánu odstartovaly.'; $('#ivplan').innerHTML = ''; return; }
+    const cur = slots[k];
+    scheduleCountdown(cur.t, `iv|${iv.disc}|${iv.round}|${cur.crew}|${cur.t}`);
+    const left = (cur.t - t) / 1000;
     const sec = Math.ceil(left);
-    $('#ivcount').textContent = left > 60 ? fmtSec(sec, 0) : String(sec);
-    $('#ivcount').classList.toggle('hot', sec <= 5);
-    if (sec <= 5 && iv.lastBeep !== sec) { iv.lastBeep = sec; beep(880, 0.15); vibrate(30); }
-    $('#ivnext').innerHTML = `Startuje <b>č. ${esc(cur)}</b> ${esc(crewName(st, cur))} v ${fmtClock(iv.next, 0)}`;
-    let tt = iv.next, prev = cur;
-    $('#ivplan').innerHTML = plan.slice(0, 8).map((n, i) => {
-      if (i) { tt += (catOf(n, st) !== catOf(prev, st) ? Math.max(iv.cat, iv.int) : iv.int) * 1000; }
-      const newCat = i && catOf(n, st) !== catOf(prev, st); prev = n;
-      return `<div class="li"><span>${fmtClock(tt, 0)}</span><b>${esc(n)}</b><span>${esc(crewName(st, n))}</span>${newCat ? '<span class="tag">nová kategorie</span>' : ''}</div>`;
-    }).join('');
-    $('#ivskipped').innerHTML = iv.skipped.length ? 'Přeskočeno: ' + iv.skipped.map(n => `<span class="chip" data-back="${n}">${n} ↩</span>`).join('') : '';
+    $('#ivcount').textContent = justStarted ? 'START' : (left > 60 ? fmtSec(sec, 0) : String(sec));
+    $('#ivcount').classList.toggle('hot', !justStarted && sec <= 5);
+    $('#ivnext').innerHTML = `Startuje <b>č. ${esc(cur.crew)}</b> ${esc(crewName(st, cur.crew))} v ${fmtClock(cur.t, 0)}`;
+    $('#ivplan').innerHTML = slots.slice(k, k + 8).map(x => `<div class="li"><span class="mono">${fmtClock(x.t, 0)}</span><b>${x.crew ? esc(x.crew) : '–'}</b><span>${x.crew ? esc(crewName(st, x.crew)) : 'volný slot'}</span>${x.newCat ? '<span class="tag">nová kat.</span>' : ''}</div>`).join('');
+    $('#ivskipped').innerHTML = iv.skipped.length ? 'Přeskočeno (klepni = vrátit): ' + iv.skipped.map(n => `<span class="chip" data-back="${esc(n)}">${esc(n)} ↩</span>`).join('') : '';
   };
+  const ivRun = () => { clearInterval(ivTimer); ivTimer = setInterval(ivTick, 100); $('#ivrun').hidden = false; $('#ivgo').disabled = true; $('#ivcard').open = true; };
   $('#ivgo').onclick = () => {
     const st = st0(); if (!st) return toast('Vyber závod.', true);
     if (!st.crews.size) return toast('Závod nemá startovní listinu.', true);
     if (!guardWrite(st)) return;
-    let next = now() + 10000;
+    let t0 = now() + 10000;
     const at = $('#ivat').value.trim();
     if (at) {
       const m = at.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
       if (!m) return toast('Čas zadej jako hh:mm:ss', true);
-      const d = new Date(now()); d.setHours(+m[1], +m[2], +(m[3] || 0), 0); next = d.getTime();
+      const d = new Date(now()); d.setHours(+m[1], +m[2], +(m[3] || 0), 0); t0 = d.getTime();
     }
-    beep(440, 0.01); // odemkne zvuk na iOS
-    iv = { disc: ui.disc, round: +ui.round, int: +$('#ivs').value, cat: +$('#ivc').value, next, skipped: [], done: [], override: '', timer: setInterval(ivTick, 50) };
-    $('#ivrun').hidden = false; $('#ivgo').disabled = true;
+    const started = new Set([...st.runs.values()].filter(r => r.disc === ui.disc && r.round === +ui.round).map(r => r.crew));
+    const order = [...st.crews.keys()].filter(n => !started.has(n)).sort((a, b) => a - b);
+    if (!order.length) return toast('V tomto kole už odstartovali všichni.', true);
+    unlockAudio(); // odemkne zvuk (iOS/Android chtějí klepnutí)
+    iv = { disc: ui.disc, round: +ui.round, int: +$('#ivs').value, cat: +$('#ivc').value };
+    publish({ t0, order, skipped: [], stopped: false });
+    ivRun();
   };
-  $('#ivstop').onclick = () => { if (iv) clearInterval(iv.timer); iv = null; $('#ivrun').hidden = true; $('#ivgo').disabled = false; };
-  $('#ivskip').onclick = () => { const st = st0(); if (iv && st) { const p = buildPlan(st); if (p[0]) iv.skipped.push(p[0]); iv.override = ''; } };
-  $('#ivchg').onchange = e => { if (iv) { iv.override = e.target.value.trim(); e.target.value = ''; } };
-  $('#ivskipped').onclick = e => { const n = e.target.dataset.back; if (n && iv) iv.skipped = iv.skipped.filter(x => x !== n); };
+  $('#ivstop').onclick = () => {
+    if (!iv || !confirm('Zastavit intervalový start?')) return;
+    publish({ stopped: true }); clearInterval(ivTimer); iv = null; $('#ivrun').hidden = true; $('#ivgo').disabled = false;
+  };
+  $('#ivskip').onclick = () => {
+    const st = st0(); if (!iv || !st) return;
+    const slots = ivSchedule(iv, st), k = curIdx(slots, now()); if (k < 0) return;
+    const order = [...iv.order]; const n = order[k]; order[k] = ''; // slot zůstane prázdný
+    publish({ order, skipped: [...iv.skipped, n] });
+  };
+  const putAt = (n, kOff) => {
+    const st = st0(); if (!iv || !st) return;
+    const slots = ivSchedule(iv, st); let k = curIdx(slots, now()); if (k < 0) k = iv.order.length;
+    k = Math.min(k + kOff, iv.order.length);
+    const rest = iv.order.map((x, i) => (i >= k && x === n ? null : x)).filter(x => x !== null);
+    rest.splice(k, 0, n);
+    publish({ order: rest, skipped: iv.skipped.filter(x => x !== n) });
+  };
+  $('#ivchg').onchange = e => { const n = e.target.value.trim(); e.target.value = ''; if (n) putAt(n, 0); };
+  $('#ivskipped').onclick = e => { const n = e.target.dataset.back; if (n) putAt(n, 1); };
+  // převzetí rozběhnutého plánu po obnovení stránky
+  { const st = st0(); const p = st && st.ivplan; if (p && !p.stopped && p.dev === cfg.dev) { iv = { ...p }; ui.disc = p.disc; ui.round = p.round; saveUi(); setSeg(); ivRun(); } }
 
   return {
     update(st) {
@@ -320,7 +362,7 @@ VIEWS.start = () => {
       // startovka SVoČR střídá kategorie posádku po posádce -> delší pauza mezi kategoriemi nedává smysl
       if (!ivcDefaulted && [...st.crews.values()].some(c => c.cat)) { $('#ivc').value = '0'; ivcDefaulted = true; }
     },
-    destroy() { if (iv) clearInterval(iv.timer); },
+    destroy() { clearInterval(ivTimer); },
   };
 };
 
@@ -719,6 +761,117 @@ VIEWS.tv = () => {
     destroy() { window.removeEventListener('resize', refit); clearInterval(fitTimer); },
   };
 };
+
+// ---------- monitor startu ----------
+// Velká obrazovka u startu: kdo startuje, odpočet do startu, zvuk posledních 5 s, další na řadě.
+// Řídí se plánem intervalového startu, který spustil startér.
+VIEWS.startmon = () => {
+  const q = new URLSearchParams(location.hash.split('?')[1] || '');
+  if (q.get('race')) { cfg.race = q.get('race'); saveCfg(); }
+  let sound = false;
+  main.innerHTML = `
+    <div class="tv2 smon">
+      <header class="tvhead">
+        <div class="brand"><span class="logo">SVoČR</span><span class="sub">start</span></div>
+        <div class="tvtitle"><div id="smname" class="name"></div><div id="smdisc" class="disc"></div></div>
+        <div class="tvclock"><button class="snd" id="smsnd" title="zvuk">🔇 zvuk vypnutý</button><span data-clock class="clock"></span></div>
+      </header>
+      <section class="pane smmain" id="smmain">
+        <div class="smlabel">Startuje</div>
+        <div class="smcrew" id="smcrew"></div>
+        <div class="smcount" id="smcount"><svg viewBox="0 0 100 100" class="ring"><circle cx="50" cy="50" r="46" class="bg"/><circle cx="50" cy="50" r="46" class="fg" id="smring"/></svg><span id="smnum"></span></div>
+        <div class="smat" id="smat"></div>
+      </section>
+      <section class="pane smnext">
+        <h2><span>Další na řadě</span><em id="smleft"></em></h2>
+        <div id="smlist" class="smlist"></div>
+      </section>
+      <div class="smsound" id="smsoundbox"><button id="smsoundbtn">🔊 Klepni pro zapnutí zvuku</button><div>Zvuk odpočtu posledních 5 sekund se ozve z tohoto zařízení.</div></div>
+    </div>`;
+  const root = main.querySelector('.smon');
+  root.addEventListener('dblclick', () => document.documentElement.requestFullscreen && document.documentElement.requestFullscreen().catch(() => {}));
+  const setSound = on => { sound = on; if (on) unlockAudio(); $('#smsoundbox').hidden = on; $('#smsnd').textContent = on ? '🔊 zvuk' : '🔇 zvuk vypnutý'; };
+  $('#smsoundbtn').onclick = () => setSound(true);
+  $('#smsnd').onclick = () => setSound(!sound);
+  const sig = {};
+  const put = (id, html) => { if (sig[id] !== html) { sig[id] = html; $('#' + id).innerHTML = html; } };
+  const catShort = c => String(c || '').replace(/^P5\s*-\s*/, '');
+  let slots = [], plan = null, stRef = null;
+
+  const tick = () => {
+    const t = now();
+    const main_ = $('#smmain'); if (!main_) return;
+    if (!plan) return;
+    // aktuální = první posádka, která ještě nestartovala (nebo startovala před chvílí -> „START!“)
+    const k = slots.findIndex(x => x.crew && x.t > t - 2000);
+    const cur = slots[k];
+    let state = 'idle';
+    if (cur) {
+      const left = (cur.t - t) / 1000;
+      if (left <= 0) state = 'go';
+      else if (left <= 5) state = 'hot';
+      else if (left <= 10) state = 'warn';
+      else state = 'wait';
+      put('smnum', state === 'go' ? 'START!' : (left >= 60 ? fmtSec(Math.ceil(left), 0) : String(Math.ceil(left))));
+      // kruh: ubývá během posledního intervalu
+      const span = Math.max(5, (plan.int || 60));
+      const frac = Math.max(0, Math.min(1, left / span));
+      $('#smring').style.strokeDashoffset = String(289 * (1 - frac));
+      if (sound) scheduleCountdown(cur.t, `mon|${plan.disc}|${plan.round}|${cur.crew}|${cur.t}`);
+    }
+    main_.dataset.state = state;
+  };
+  const timer = setInterval(tick, 100);
+
+  return {
+    update(st) {
+      stRef = st;
+      if (!st || !st.race) { put('smname', 'Žádný závod'); return; }
+      put('smname', esc(st.race.name));
+      const p = st.ivplan && !st.ivplan.stopped ? st.ivplan : null;
+      plan = p;
+      if (!p) {
+        slots = [];
+        put('smdisc', '');
+        put('smcrew', '<div class="smidle">Intervalový start zatím neběží</div><div class="smidle2">Startér ho spustí v aplikaci startéra (Intervalový start → Zahájit start).</div>');
+        put('smnum', ''); put('smat', ''); put('smlist', ''); put('smleft', '');
+        $('#smmain').dataset.state = 'idle';
+        return;
+      }
+      slots = ivSchedule(p, st);
+      const catGap = (p.cat || 0) > p.int; // značit novou kategorii jen když je mezi nimi delší pauza
+      put('smdisc', `<span class="chip">${DISCS[p.disc]} · ${p.round}. kolo</span><span class="chip ghost">interval ${fmtSec(p.int, 0)}</span>`);
+      const t = now();
+      const k = slots.findIndex(x => x.crew && x.t > t - 2000);
+      const cur = slots[k];
+      if (!cur) {
+        put('smcrew', '<div class="smidle">Všechny posádky odstartovaly</div>');
+        put('smnum', ''); put('smat', ''); put('smlist', ''); put('smleft', '');
+        return;
+      }
+      const c = st.crews.get(cur.crew) || {};
+      put('smcrew', `<div class="bib xl">${esc(cur.crew)}</div><div class="who">
+          <div class="cname">${esc(c.name || 'Posádka ' + cur.crew)}</div>
+          <div class="members">${esc((c.members || []).join(' · '))}</div>
+          <div><span class="tag cat">${esc(catShort(catOf(cur.crew, st)))}</span>${cur.newCat && catGap ? '<span class="tag split">nová kategorie</span>' : ''}</div></div>`);
+      put('smat', `start v <b class="mono">${fmtClock(cur.t, 0)}</b>`);
+      const next = slots.slice(k + 1).filter(x => x.crew);
+      put('smleft', next.length ? `zbývá ${next.length + 1} posádek` : 'poslední posádka');
+      put('smlist', next.slice(0, 7).map(x => {
+        const cc = st.crews.get(x.crew) || {};
+        return `<div class="smrow ${x.newCat && catGap ? 'newcat' : ''}">
+          <div class="bib sm">${esc(x.crew)}</div>
+          <div class="who"><div class="cname">${esc(cc.name || 'Posádka ' + x.crew)}</div><div class="sub"><span class="tag cat">${esc(catShort(catOf(x.crew, st)))}</span>${x.newCat && catGap ? 'nová kategorie' : ''}</div></div>
+          <div class="time"><div class="t mono">${fmtClock(x.t, 0)}</div><div class="d mono">za ${fmtSec(Math.max(0, Math.round((x.t - t) / 1000)), 0)}</div></div>
+        </div>`;
+      }).join('') || '<div class="empty">Žádné další posádky</div>');
+      tick();
+    },
+    destroy() { clearInterval(timer); },
+  };
+};
+// „za m:ss“ v seznamu dalších posádek se mění každou sekundu
+setInterval(() => { if (document.body.dataset.view === 'startmon' && view && view.update) view.update(cfg.race ? derive(cfg.race) : null); }, 1000);
 
 // ---------- správce ----------
 VIEWS.admin = () => {

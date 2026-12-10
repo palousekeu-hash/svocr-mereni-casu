@@ -4,7 +4,8 @@ Webová aplikace pro měření času na vodáckých závodech (pramice): **slalo
 Je stavěná na mobilní telefony a funguje **i bez signálu**.
 
 Role: startér (jednotlivý, hromadný i intervalový start s odpočtem), cílař, brankový rozhodčí (0 / 5 / 50),
-mezičasy, výsledky, monitor pro diváky a správce závodů.
+mezičasy, výsledky, monitor výsledků pro diváky (`#/tv`), monitor startu s odpočtem a pípáním (`#/startmon`)
+a správce závodů.
 
 ## Jak to funguje
 

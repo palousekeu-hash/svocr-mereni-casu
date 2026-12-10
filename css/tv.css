@@ -8,9 +8,9 @@
 @font-face{font-family:"Barlow";font-weight:500;font-display:swap;src:url(../fonts/b-latin-500.woff2) format("woff2");unicode-range:U+0000-00FF,U+2000-206F,U+20AC,U+2122}
 @font-face{font-family:"Barlow";font-weight:500;font-display:swap;src:url(../fonts/b-latin-ext-500.woff2) format("woff2");unicode-range:U+0100-024F,U+1E00-1EFF}
 
-body[data-view=tv]{padding:0;background:#071526;overflow:hidden}
-body[data-view=tv] > header,body[data-view=tv] .racebar,body[data-view=tv] > footer,body[data-view=tv] .toast{display:none}
-body[data-view=tv] main{padding:0;max-width:none;margin:0}
+body[data-view=tv],body[data-view=startmon]{padding:0;background:#071526;overflow:hidden}
+body[data-view=tv] > header,body[data-view=tv] .racebar,body[data-view=tv] > footer,body[data-view=tv] .toast,body[data-view=startmon] > header,body[data-view=startmon] .racebar,body[data-view=startmon] > footer,body[data-view=startmon] .toast{display:none}
+body[data-view=tv] main,body[data-view=startmon] main{padding:0;max-width:none;margin:0}
 
 .tv2{
   --u:min(1vw,1.778vh);
@@ -123,3 +123,50 @@ body[data-view=tv] main{padding:0;max-width:none;margin:0}
 .top .medal{flex-basis:calc(var(--u)*2.6);height:calc(var(--u)*2.6);font-size:calc(var(--u)*1.6)}
 .top .bib.sm{width:calc(var(--u)*3);height:calc(var(--u)*3);font-size:calc(var(--u)*1.8)}
 .pane{padding:calc(var(--u)*1) calc(var(--u)*1.2)}
+
+/* ---------- monitor startu ---------- */
+.smon{grid-template-columns:1.55fr 1fr;grid-template-rows:auto 1fr;grid-template-areas:"head head" "main next"}
+.smmain{grid-area:main;position:relative;align-items:center;justify-content:center;text-align:center;transition:background .25s,border-color .25s}
+.smnext{grid-area:next}
+.smlabel{position:absolute;top:calc(var(--u)*1.2);left:calc(var(--u)*1.4);font:800 calc(var(--u)*1.6)/1 "Barlow Condensed",sans-serif;letter-spacing:.08em;text-transform:uppercase;color:var(--acc)}
+.smcrew{display:flex;align-items:center;gap:calc(var(--u)*1.6);text-align:left;max-width:92%}
+.smcrew .cname{font-size:calc(var(--u)*3.4)}
+.smcrew .members{font-size:calc(var(--u)*1.35)}
+.smcrew .tag{font-size:calc(var(--u)*1.2)}
+.bib.xl{width:calc(var(--u)*9);height:calc(var(--u)*9);font-size:calc(var(--u)*5.6);border-radius:calc(var(--u)*1.2)}
+.smcount{position:relative;width:calc(var(--u)*24);height:calc(var(--u)*24);margin:calc(var(--u)*1.2) 0 calc(var(--u)*.6);display:flex;align-items:center;justify-content:center}
+.smcount .ring{position:absolute;inset:0;transform:rotate(-90deg)}
+.smcount circle{fill:none;stroke-width:5}
+.smcount .bg{stroke:rgba(255,255,255,.08)}
+.smcount .fg{stroke:var(--acc);stroke-linecap:round;stroke-dasharray:289;stroke-dashoffset:0;transition:stroke-dashoffset .1s linear,stroke .2s}
+#smnum{position:relative;font:800 calc(var(--u)*11)/1 "Barlow Condensed",sans-serif;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.smat{font-size:calc(var(--u)*1.6);color:var(--dim)}.smat b{color:var(--ink);font-size:1.25em}
+.smidle{font:800 calc(var(--u)*3.6)/1.1 "Barlow Condensed",sans-serif;color:var(--ink)}
+.smidle2{margin-top:.6em;color:var(--dim);font-size:calc(var(--u)*1.4)}
+.smmain[data-state=idle] .smcount,.smmain[data-state=idle] .smlabel{display:none}
+.smmain[data-state=warn] .fg{stroke:var(--amber)}
+.smmain[data-state=warn] #smnum{color:var(--amber)}
+.smmain[data-state=hot]{border-color:var(--red);background:radial-gradient(circle at 50% 60%,rgba(255,77,94,.28),rgba(255,77,94,.04) 70%)}
+.smmain[data-state=hot] .fg{stroke:var(--red)}
+.smmain[data-state=hot] #smnum{color:#fff;animation:beat 1s infinite}
+.smmain[data-state=go]{border-color:var(--acc2);background:radial-gradient(circle at 50% 60%,rgba(0,224,164,.45),rgba(0,224,164,.08) 75%)}
+.smmain[data-state=go] #smnum{color:var(--acc2);font-size:calc(var(--u)*8)}
+.smmain[data-state=go] .fg{stroke:var(--acc2)}
+@keyframes beat{0%{transform:scale(1.08)}30%{transform:scale(1)}}
+.smlist{display:flex;flex-direction:column;gap:calc(var(--u)*.5);overflow:hidden}
+.smrow{display:flex;align-items:center;gap:calc(var(--u)*.9);padding:calc(var(--u)*.45) calc(var(--u)*.8);border-radius:calc(var(--u)*.8);background:rgba(255,255,255,.04)}
+.smrow:first-child{background:rgba(41,182,246,.14);border:1px solid rgba(41,182,246,.35)}
+.smrow.newcat{border-top:2px dashed var(--amber)}
+.smrow .cname{font-size:calc(var(--u)*1.6)}
+.smrow .sub{color:var(--dim);font-size:calc(var(--u)*1);margin-top:.15em}
+.smrow .time{text-align:right}.smrow .t{font-size:calc(var(--u)*2)}.smrow .d{font-size:calc(var(--u)*1.1);color:var(--dim)}
+.tvtitle .chip.ghost{background:rgba(255,255,255,.1);color:var(--ink)}
+.snd{border:0;background:rgba(255,255,255,.08);color:var(--dim);font:600 calc(var(--u)*1) "Barlow",sans-serif;border-radius:99px;padding:.3em .8em;margin-bottom:.4em;cursor:pointer}
+.smsound{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.8em;color:var(--ink);font-size:calc(var(--u)*1.3);z-index:5;background:rgba(4,12,24,.72);backdrop-filter:blur(3px)}
+.smsound button{font:800 calc(var(--u)*1.8) "Barlow Condensed",sans-serif;padding:.5em 1.4em;border:0;border-radius:99px;background:var(--acc);color:#04203a;cursor:pointer;box-shadow:0 10px 30px rgba(0,0,0,.4)}
+.smsound[hidden]{display:none}
+@media (max-aspect-ratio:1/1){
+  .smon{grid-template-columns:1fr;grid-template-areas:"head" "main" "next"}
+  .smcount{width:calc(var(--u)*34);height:calc(var(--u)*34)}#smnum{font-size:calc(var(--u)*15)}
+  .smcrew{flex-direction:column;text-align:center}
+}

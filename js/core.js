@@ -196,10 +196,11 @@ export function derive(raceId) {
   const st = {
     race: races().find(r => r.id === raceId) || null,
     crews: new Map(), closed: false, runs: new Map(), starts: [], finishes: [], unassigned: [],
-    pens: new Map(), dnfs: [], splits: [], fixes: [],
+    pens: new Map(), dnfs: [], splits: [], fixes: [], ivplan: null,
   };
   for (const e of live) {
     if (e.type === 'startlist') { st.crews = new Map(e.crews.map(c => [String(c.n), c])); }
+    if (e.type === 'ivplan') st.ivplan = e;
     if (e.type === 'close') st.closed = true;
     if (e.type === 'reopen') st.closed = false;
   }
@@ -268,6 +269,24 @@ export function computeRun(r) {
   if (r.fix) r.time = r.fix.sec;
   r.done = r.time != null || !!r.dnf;
   return r;
+}
+
+// Intervalový start: plán sdílí startér všem (monitor startu). Časy slotů se počítají
+// deterministicky z t0, intervalu a pořadí; prázdný slot ('') = přeskočená posádka.
+export function ivSchedule(plan, st) {
+  const out = [];
+  let t = plan.t0, prev = null;
+  plan.order.forEach((crew, i) => {
+    let newCat = false;
+    if (i > 0) {
+      newCat = !!(crew && prev && catOf(crew, st) !== catOf(prev, st));
+      t += (newCat ? Math.max(plan.cat || 0, plan.int) : plan.int) * 1000;
+    }
+    const run = crew ? st.runs.get(runKey(plan.disc, plan.round, crew)) : null;
+    out.push({ i, crew, t, newCat, started: !!run, startedAt: run ? run.start : null });
+    if (crew) prev = crew;
+  });
+  return out;
 }
 
 export function penOf(st, round, crew) {
