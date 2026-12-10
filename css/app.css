@@ -63,3 +63,9 @@ a{color:var(--pri)}
 .selwho{flex:1;min-width:0}.selwho span{font-weight:600}.selwho .num{font-size:26px}
 .selsum{text-align:center}.selsum b{font-size:22px}
 .chip sup{font-size:12px;opacity:.75;margin-left:1px}
+/* logo SVoČR */
+.hlogo{flex:0 0 auto;display:flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25)}
+.hlogo img{width:30px;height:30px}
+.hero{display:flex;align-items:center;gap:14px;margin:4px 0 16px}
+.hero img{width:72px;height:72px;border-radius:50%;background:#fff;padding:3px;box-shadow:0 2px 8px rgba(0,0,0,.15)}
+.hero-t{font-size:24px;font-weight:800}.hero-s{color:var(--muted);font-size:14px}

@@ -185,6 +185,7 @@ setInterval(() => sync(), 4000);
 const VIEWS = {};
 VIEWS[''] = () => {
   main.innerHTML = `
+    <div class="hero"><img src="icons/svocr-logo.svg" alt="SVoČR"><div><div class="hero-t">Měření času</div><div class="hero-s">Svaz vodáků České republiky</div></div></div>
     <div class="roles">
       ${['start', 'cil', 'branky', 'mez', 'vysledky', 'tv', 'startmon', 'admin', 'nastaveni'].map(k => `
         <a class="role" href="#/${k}"><span class="ri">${ROLES[k].icon}</span><span>${ROLES[k].title}</span></a>`).join('')}
@@ -632,7 +633,7 @@ VIEWS.tv = () => {
   main.innerHTML = `
     <div class="tv2">
       <header class="tvhead">
-        <div class="brand"><span class="logo">SVoČR</span><span class="sub">měření času</span></div>
+        <div class="brand"><span class="logodisc"><img src="icons/svocr-logo.svg" alt="SVoČR"></span><span class="btxt"><span class="org">Svaz vodáků ČR</span><span class="sub">měření času</span></span></div>
         <div class="tvtitle"><div id="tvname" class="name"></div><div id="tvdisc" class="disc"></div></div>
         <div class="tvclock"><span class="live" id="tvlive">● LIVE</span><span data-clock class="clock"></span></div>
       </header>
@@ -772,7 +773,7 @@ VIEWS.startmon = () => {
   main.innerHTML = `
     <div class="tv2 smon">
       <header class="tvhead">
-        <div class="brand"><span class="logo">SVoČR</span><span class="sub">start</span></div>
+        <div class="brand"><span class="logodisc"><img src="icons/svocr-logo.svg" alt="SVoČR"></span><span class="btxt"><span class="org">Svaz vodáků ČR</span><span class="sub">start</span></span></div>
         <div class="tvtitle"><div id="smname" class="name"></div><div id="smdisc" class="disc"></div></div>
         <div class="tvclock"><button class="snd" id="smsnd" title="zvuk">🔇 zvuk vypnutý</button><span data-clock class="clock"></span></div>
       </header>
