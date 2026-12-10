@@ -2,7 +2,7 @@ import {
   cfg, saveCfg, status, onChange, addEvent, sync, timeSync, races, derive, onCourse, results, penOf,
   DISCS, GATES, catOf, fmtSec, fmtClock, now, parseStartlist, pendingCount, exportEvents, importEvents, readTextFile, ivSchedule,
   resetLocal, apiPost, checkPin, pins,
-} from './core.js';
+} from './core.js?v=0.5.0';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -46,8 +46,10 @@ function beep(freq = 880, dur = 0.15) {
   } catch {}
 }
 // Odpočet 5-4-3-2-1 a dlouhý tón přesně naplánovaný ve zvukovém čipu (nezávisí na zpoždění časovačů)
+const toneNodes = [];
 function tone(freq, dur, at) {
   const o = actx.createOscillator(), g = actx.createGain();
+  toneNodes.push(o); o.onended = () => { const i = toneNodes.indexOf(o); if (i >= 0) toneNodes.splice(i, 1); };
   o.type = 'square'; o.frequency.value = freq; o.connect(g); g.connect(actx.destination);
   g.gain.setValueAtTime(0.0001, at); g.gain.exponentialRampToValueAtTime(0.35, at + 0.01);
   g.gain.setValueAtTime(0.35, at + dur - 0.03); g.gain.exponentialRampToValueAtTime(0.0001, at + dur);
@@ -66,6 +68,11 @@ function scheduleCountdown(slotT, key) {
     tone(1320, 0.8, base);
     countdownDone.add(key);
   } catch {}
+}
+// zrušit naplánované pípání (přerušení startu)
+function cancelCountdowns() {
+  for (const o of toneNodes.splice(0)) { try { o.stop(); } catch {} }
+  countdownDone.clear();
 }
 function unlockAudio() {
   try { actx ||= new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); tone(440, 0.03, actx.currentTime); } catch {}
@@ -185,7 +192,7 @@ setInterval(() => sync(), 4000);
 const VIEWS = {};
 VIEWS[''] = () => {
   main.innerHTML = `
-    <div class="hero"><img src="icons/svocr-logo.svg" alt="SVoČR"><div><div class="hero-t">Měření času</div><div class="hero-s">Svaz vodáků České republiky</div></div></div>
+    <div class="hero"><img src="icons/svocr-logo.svg" alt="SVoČR" width="72" height="72" style="width:72px;height:72px"><div><div class="hero-t">Měření času</div><div class="hero-s">Svaz vodáků České republiky</div></div></div>
     <div class="roles">
       ${['start', 'cil', 'branky', 'mez', 'vysledky', 'tv', 'startmon', 'admin', 'nastaveni'].map(k => `
         <a class="role" href="#/${k}"><span class="ri">${ROLES[k].icon}</span><span>${ROLES[k].title}</span></a>`).join('')}
@@ -231,6 +238,16 @@ VIEWS.start = () => {
       <div id="ivrun" hidden>
         <div class="count" id="ivcount">–</div>
         <div class="center" id="ivnext"></div>
+        <button class="big pause" id="ivpause">⏸ PŘERUŠIT START</button>
+        <div class="card warnbox" id="ivpaused" hidden>
+          <b>Start je přerušený</b> <span class="small" id="ivpausedat"></span>
+          <div class="small">Až bude trať volná, pokračuj. Další posádka pojede za zvolenou dobu, ostatní podle intervalu.</div>
+          <div class="row wrap">
+            <select id="ivresin">${[10, 20, 30, 60, 120].map(s => `<option value="${s}" ${s === 30 ? 'selected' : ''}>za ${fmtSec(s, 0)}</option>`).join('')}</select>
+            <input id="ivresat" placeholder="nebo v hh:mm:ss" inputmode="numeric">
+          </div>
+          <button class="big go" id="ivresume">▶ POKRAČOVAT VE STARTU</button>
+        </div>
         <div class="row"><input id="ivchg" inputmode="numeric" placeholder="změnit č."><button class="btn" id="ivskip">Přeskočit</button><button class="btn bad" id="ivstop">Zastavit</button></div>
         <div id="ivplan" class="list small"></div>
         <div id="ivskipped" class="chips"></div>
@@ -282,14 +299,23 @@ VIEWS.start = () => {
   let ivTimer = null;
   const publish = changes => {
     iv = { ...iv, ...changes };
-    addEvent('ivplan', { race: cfg.race, disc: iv.disc, round: iv.round, int: iv.int, cat: iv.cat, t0: iv.t0, order: iv.order, skipped: iv.skipped, stopped: !!iv.stopped });
+    addEvent('ivplan', { race: cfg.race, disc: iv.disc, round: iv.round, int: iv.int, cat: iv.cat, t0: iv.t0, order: iv.order, skipped: iv.skipped, stopped: !!iv.stopped, paused: !!iv.paused, pausedAt: iv.pausedAt || null });
   };
-  const curIdx = (slots, t) => slots.findIndex(x => x.crew && !x.started && x.t > t - 1500);
+  const curIdx = (slots, t) => iv && iv.paused ? slots.findIndex(x => x.crew && !x.started) : slots.findIndex(x => x.crew && !x.started && x.t > t - 1500);
   const ivTick = () => {
     if (!iv) return;
     const st = st0(); if (!st) return;
     const t = now();
     const slots = ivSchedule(iv, st);
+    $('#ivpause').hidden = !!iv.paused; $('#ivpaused').hidden = !iv.paused;
+    if (iv.paused) {
+      const k = curIdx(slots, t), cur = slots[k];
+      $('#ivpausedat').textContent = iv.pausedAt ? 'od ' + fmtClock(iv.pausedAt, 0) : '';
+      $('#ivcount').textContent = 'PAUZA'; $('#ivcount').classList.remove('hot');
+      $('#ivnext').innerHTML = cur ? `Na řadě je <b>č. ${esc(cur.crew)}</b> ${esc(crewName(st, cur.crew))}` : 'Žádné další posádky.';
+      $('#ivplan').innerHTML = k < 0 ? '' : slots.slice(k, k + 8).filter(x => x.crew).map(x => `<div class="li"><span class="mono">–</span><b>${esc(x.crew)}</b><span>${esc(crewName(st, x.crew))}</span></div>`).join('');
+      return;
+    }
     // odstartovat posádky, jejichž čas nastal (nejvýš 30 s zpětně – po uspání telefonu nestartovat staré sloty)
     for (const x of slots) if (x.crew && !x.started && x.t <= t && t - x.t < 30000) { doStart([x.crew], x.t, iv.disc, iv.round); x.started = true; x.startedAt = x.t; }
     const k = curIdx(slots, t);
@@ -329,6 +355,33 @@ VIEWS.start = () => {
   $('#ivstop').onclick = () => {
     if (!iv || !confirm('Zastavit intervalový start?')) return;
     publish({ stopped: true }); clearInterval(ivTimer); iv = null; $('#ivrun').hidden = true; $('#ivgo').disabled = false;
+  };
+  $('#ivpause').onclick = () => {
+    if (!iv) return;
+    cancelCountdowns();
+    publish({ paused: true, pausedAt: now() });
+    vibrate(200); toast('Start přerušen');
+    ivTick();
+  };
+  $('#ivresume').onclick = () => {
+    const st = st0(); if (!iv || !st) return;
+    const slots = ivSchedule(iv, st), k = curIdx(slots, now());
+    if (k < 0) return toast('Žádné další posádky.', true);
+    let t0 = now() + (+$('#ivresin').value) * 1000;
+    const at = $('#ivresat').value.trim();
+    if (at) {
+      const m = at.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+      if (!m) return toast('Čas zadej jako hh:mm:ss', true);
+      const d = new Date(now()); d.setHours(+m[1], +m[2], +(m[3] || 0), 0); t0 = d.getTime();
+      if (t0 < now() + 5000) return toast('Čas musí být aspoň 5 s v budoucnu.', true);
+    }
+    // zbylé pořadí od posádky na řadě; další posádky se posunou o dobu přerušení
+    const order = iv.order.slice(k);
+    $('#ivresat').value = '';
+    unlockAudio();
+    publish({ order, t0, paused: false, pausedAt: null });
+    toast('Start pokračuje v ' + fmtClock(t0, 0));
+    ivTick();
   };
   $('#ivskip').onclick = () => {
     const st = st0(); if (!iv || !st) return;
@@ -633,7 +686,7 @@ VIEWS.tv = () => {
   main.innerHTML = `
     <div class="tv2">
       <header class="tvhead">
-        <div class="brand"><span class="logodisc"><img src="icons/svocr-logo.svg" alt="SVoČR"></span><span class="btxt"><span class="org">Svaz vodáků ČR</span><span class="sub">měření času</span></span></div>
+        <div class="brand"><span class="logodisc"><img src="icons/svocr-logo.svg" alt="SVoČR" width="64" height="64"></span><span class="btxt"><span class="org">Svaz vodáků ČR</span><span class="sub">měření času</span></span></div>
         <div class="tvtitle"><div id="tvname" class="name"></div><div id="tvdisc" class="disc"></div></div>
         <div class="tvclock"><span class="live" id="tvlive">● LIVE</span><span data-clock class="clock"></span></div>
       </header>
@@ -773,7 +826,7 @@ VIEWS.startmon = () => {
   main.innerHTML = `
     <div class="tv2 smon">
       <header class="tvhead">
-        <div class="brand"><span class="logodisc"><img src="icons/svocr-logo.svg" alt="SVoČR"></span><span class="btxt"><span class="org">Svaz vodáků ČR</span><span class="sub">start</span></span></div>
+        <div class="brand"><span class="logodisc"><img src="icons/svocr-logo.svg" alt="SVoČR" width="64" height="64"></span><span class="btxt"><span class="org">Svaz vodáků ČR</span><span class="sub">start</span></span></div>
         <div class="tvtitle"><div id="smname" class="name"></div><div id="smdisc" class="disc"></div></div>
         <div class="tvclock"><button class="snd" id="smsnd" title="zvuk">🔇 zvuk vypnutý</button><span data-clock class="clock"></span></div>
       </header>
@@ -797,12 +850,13 @@ VIEWS.startmon = () => {
   const sig = {};
   const put = (id, html) => { if (sig[id] !== html) { sig[id] = html; $('#' + id).innerHTML = html; } };
   const catShort = c => String(c || '').replace(/^P5\s*-\s*/, '');
-  let slots = [], plan = null, stRef = null;
+  let slots = [], plan = null, stRef = null, wasPaused = false;
 
   const tick = () => {
     const t = now();
     const main_ = $('#smmain'); if (!main_) return;
     if (!plan) return;
+    if (plan.paused) { main_.dataset.state = 'paused'; put('smnum', 'STOP'); $('#smring').style.strokeDashoffset = '289'; return; }
     // aktuální = první posádka, která ještě nestartovala (nebo startovala před chvílí -> „START!“)
     const k = slots.findIndex(x => x.crew && x.t > t - 2000);
     const cur = slots[k];
@@ -840,6 +894,20 @@ VIEWS.startmon = () => {
         return;
       }
       slots = ivSchedule(p, st);
+      if (p.paused) {
+        if (!wasPaused) cancelCountdowns();
+        wasPaused = true;
+        const nx = slots.filter(x => x.crew && !x.started);
+        const c0 = nx[0] && (st.crews.get(nx[0].crew) || {});
+        put('smdisc', `<span class="chip end">Start přerušen</span><span class="chip ghost">${DISCS[p.disc]} · ${p.round}. kolo</span>`);
+        put('smcrew', nx[0] ? `<div class="bib xl">${esc(nx[0].crew)}</div><div class="who"><div class="cname">${esc(c0.name || 'Posádka ' + nx[0].crew)}</div><div class="members">${esc((c0.members || []).join(' · '))}</div><div><span class="tag split">čeká na pokyn startéra</span></div></div>` : '');
+        put('smat', `start přerušen${p.pausedAt ? ' v <b class="mono">' + fmtClock(p.pausedAt, 0) + '</b>' : ''} – vyčkejte`);
+        put('smleft', nx.length ? `zbývá ${nx.length} posádek` : '');
+        put('smlist', nx.slice(1, 8).map(x => { const cc = st.crews.get(x.crew) || {}; return `<div class="smrow"><div class="bib sm">${esc(x.crew)}</div><div class="who"><div class="cname">${esc(cc.name || 'Posádka ' + x.crew)}</div><div class="sub"><span class="tag cat">${esc(catShort(catOf(x.crew, st)))}</span></div></div><div class="time"><div class="t mono">–</div><div class="d">čeká</div></div></div>`; }).join(''));
+        tick();
+        return;
+      }
+      wasPaused = false;
       const catGap = (p.cat || 0) > p.int; // značit novou kategorii jen když je mezi nimi delší pauza
       put('smdisc', `<span class="chip">${DISCS[p.disc]} · ${p.round}. kolo</span><span class="chip ghost">interval ${fmtSec(p.int, 0)}</span>`);
       const t = now();

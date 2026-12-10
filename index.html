@@ -10,20 +10,20 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icons/icon-192.png" type="image/png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
-<link rel="stylesheet" href="css/app.css">
-<link rel="stylesheet" href="css/tv.css">
-<script>window.APP_VERSION = '0.4.1';</script>
+<link rel="stylesheet" href="css/app.css?v=0.5.0">
+<link rel="stylesheet" href="css/tv.css?v=0.5.0">
+<script>window.APP_VERSION = '0.5.0';</script>
 </head>
 <body>
 <header>
   <button id="back" class="hb" aria-label="Zpět" hidden>‹</button>
-  <a href="#/" class="hlogo" aria-label="Domů"><img src="icons/svocr-logo.svg" alt="SVoČR"></a>
+  <a href="#/" class="hlogo" aria-label="Domů" style="width:34px;height:34px;flex:0 0 34px"><img src="icons/svocr-logo.svg" alt="SVoČR" width="30" height="30" style="width:30px;height:30px"></a>
   <h1 id="title">Měření času</h1>
   <button id="sync" class="sync">…</button>
 </header>
 <div class="racebar"><select id="race" aria-label="Závod"></select></div>
 <main id="main"></main>
 <footer><button id="who" class="whochip"></button></footer>
-<script type="module" src="js/app.js"></script>
+<script type="module" src="js/app.js?v=0.5.0"></script>
 </body>
 </html>

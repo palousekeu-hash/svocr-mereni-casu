@@ -178,3 +178,7 @@ body[data-view=tv] main,body[data-view=startmon] main{padding:0;max-width:none;m
 .btxt{display:flex;flex-direction:column;line-height:1.05}
 .btxt .org{font:700 calc(var(--u)*1.35) "Barlow Condensed",sans-serif;letter-spacing:.02em;color:var(--ink)}
 .btxt .sub{font-size:calc(var(--u)*.9);color:var(--dim);text-transform:uppercase;letter-spacing:.18em;margin-top:.25em}
+
+.smmain[data-state=paused]{border-color:var(--amber);background:repeating-linear-gradient(135deg,rgba(255,176,32,.10) 0 calc(var(--u)*2),rgba(255,176,32,.03) calc(var(--u)*2) calc(var(--u)*4))}
+.smmain[data-state=paused] #smnum{color:var(--amber);font-size:calc(var(--u)*8)}
+.smmain[data-state=paused] .fg{stroke:transparent}
